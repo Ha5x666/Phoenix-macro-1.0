@@ -9,6 +9,7 @@ from typing import Any
 
 from capture.errors import FocusMonitorError
 from capture.focus import AlwaysFocusedMonitor, FocusMonitor, create_focus_monitor
+from capture.windows import WindowInfo
 from capture.sources import (
     CallableCapture,
     CaptureSource,
@@ -43,6 +44,7 @@ class RuntimeOptions:
     start_at_field: bool = False
     vision_movement: bool | None = None
     single_target: bool = False
+    target_window: WindowInfo | None = None
 
 
 @dataclass
@@ -120,6 +122,8 @@ def build_runtime(
         if not options.window_title:
             raise ConfigError("real mode requires --window-title for focus-loss detection")
         capture = MSSScreenCapture(region=options.region)
+        if options.target_window:
+            capture.window = options.target_window
         try:
             if not capture.is_available():
                 raise ConfigError("screen capture is unavailable (check permissions or region)")

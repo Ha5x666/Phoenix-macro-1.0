@@ -162,6 +162,8 @@ class Translator:
 
     def live_error_text(self, code: str | None, detail: str = "") -> str:
         key = f"live.error.{code}"
+        if code == "capture_unavailable" and detail and detail != "capture source is unavailable":
+            return f"{self.t(key)}: {detail}"
         if code and key in self._table():
             return self.t(key, detail=detail or "")
         return self.t("live.error.generic", detail=detail or str(code or ""))

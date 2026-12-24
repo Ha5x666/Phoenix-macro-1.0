@@ -29,7 +29,7 @@ python -m pytest -q tests/test_engine.py
 - В один файл упакованы `tests/`, `assets/`, `config/data/`, `profiles/`, `pyproject.toml`, пакеты проекта и зависимости (OpenCV, NumPy, PySide6, pytest, HTTPX, MSS, pynput).
 - При старте PyInstaller распаковывает архив в `%TEMP%\_MEI...`; тесты работают с этой временной копией, `.pytest_cache` в репозитории не создаётся (`-p no:cacheprovider`).
 - `pytest-timeout` в exe не включён; маркер `timeout` регистрируется как декларативный, чтобы не было предупреждений. В исходном запуске `pytest` плагин активен.
-- Проверено на Windows x64: `dist\phoenix-tests.exe -q` → **174 passed in 11.38s** (код 0), полное время с распаковкой ~16.7 с. Быстрый выборочный прогон `-q -k roblox_api` → 6 passed.
+- Проверено на Windows x64: финальная сборка `dist\phoenix-tests.exe -q` → **174 passed in 15.42s** (код 0), полное время с распаковкой ~20.9 с. Быстрый выборочный прогон `-q -k roblox_api` → 6 passed.
 - Exe не подписан; на других ОС требуется пересборка из `phoenix_tests.spec`.
 
 Результат исходного запуска на среде разработки (Windows, Python 3.14.5, зависимости из `requirements-dev.txt`): **174 passed** (около 16 с, включая полный цикл с реальным OpenCV). На других ОС см. [PLATFORMS.md](PLATFORMS.md).

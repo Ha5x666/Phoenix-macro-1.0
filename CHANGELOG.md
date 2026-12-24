@@ -39,7 +39,7 @@
 
 ### Проверено в среде разработки (Windows x64, Python 3.14.5)
 
-- `python -m pytest -q` → **174 passed**; `dist\phoenix-tests.exe -q` (frozen) → **174 passed in 11.38s**, код 0.
+- `python -m pytest -q` → **174 passed**; финальная сборка `dist\phoenix-tests.exe -q` (frozen) → **174 passed in 15.42s**, код 0.
 - `python run.py simulate --duration 15 --no-log-file --no-journal` → 4 подтверждённых сбора, 0 ошибок, код 0.
 - `python -m engine.cli replay --frames <dir> --duration 4` → навигация, обнаружение токенов, ожидаемые `collect_unconfirmed` на статичных кадрах, код 0.
 - PyInstaller: `pyinstaller --noconfirm --clean PhoenixMacro.spec` → `dist\PhoenixMacro.exe` (~112 МБ); offscreen smoke `--mode simulate --skip-first-run --smoke-test-ms 1500` → код 0; реальное окно `Phoenix Macro - Bees Farm MVP` создаётся и видно (MainWindowTitle / EnumWindows), отвечает; диалог первого запуска открывается с заголовком «Phoenix Macro — первый запуск».

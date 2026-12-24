@@ -1,0 +1,205 @@
+# Архитектура Phoenix / Bees Farm Macro (MVP 0.1.0)
+
+## 1. Принципы
+
+- **Backend first.** `engine/` и доменные пакеты не зависят от Qt. GUI — тонкий клиент, вызывающий команды `EngineRunner` и отображающий события.
+- **Разделение ответственности.** Захват (`capture`) получает кадры; зрение (`vision`) распознаёт; `gather` фильтрует, приоритезирует и проверяет результат; `navigation` выбирает/исполняет маршруты и приближение к цели; `controller` отправляет ввод; `engine` координирует через конечный автомат.
+- **Явные границы безопасности.** Любая ошибка фокуса/захвата/ввода/ориентации/времени ожидания освобождает удерживаемые клавиши и переводит сессию в `RECOVERING → STOPPED`. Неизвестное состояние/внутренняя ошибка — принудительный безопасный `STOPPED`.
+- **Тестируемость.** Все внешние зависимости (время, захват, зрение, ввод, фокус, журнал) инжектируются. Ядро (`Engine`) синхронное и детерминированное; потоковый запуск вынесен в `EngineRunner`.
+
+## 2. Поток данных
+
+```
+CaptureSource ──Frame──▶ Engine.tick()
+                            │
+                            ├─▶ FocusMonitor.has_focus()   (каждый tick; при потере — safe stop)
+                            ├─▶ LandmarkDetector (в NAVIGATING)
+                            ├─▶ TokenDetector    (в FARMING/TARGETING/VERIFYING)
+                            │        │
+                            │        ▼
+                            │   list[Observation]  (тип, bbox, center, confidence, observed_at)
+                            │        │
+                            │        ├─▶ TargetSelector ─▶ Candidate / TargetSelection
+                            │        │        (priority → cost → confidence, hysteresis)
+                            │        │
+                            │        ├─▶ TargetNavigator ─▶ Controller.move_mouse_to()
+                            │        │
+                            │        └─▶ FrameChangeVerifier (VERIFYING)
+                            │
+                            ├─▶ RouteNavigator ─▶ Controller (tap/hold/wait/click)
+                            └─▶ Controller.click() / release_all()
+                                      │
+                                      ▼
+                               EngineEvent ─▶ EventJournal(JSONL) + listeners ─▶ Qt Signal Bridge ─▶ GUI
+```
+
+Координаты:
+
+- `Observation.bbox/center` — в пикселях кадра (локальные).
+- `Frame.origin` — экранная позиция левого верхнего угла кадра (MSS region/monitor).
+- Экранная цель для `TargetNavigator`: `frame.origin + observation.center`.
+- `TargetApproach` работает в экранных координатах курсора.
+
+## 3. Конечный автомат
+
+`engine/states.py`: `SessionState` (`IDLE`, `NAVIGATING`, `FARMING`, `TARGETING`, `COLLECTING`, `VERIFYING`, `PAUSED`, `RECOVERING`, `STOPPED`), таблица `TRANSITIONS`, `StateMachine` с историей переходов и `force_stop()` как аварийный предохранитель.
+
+Основной цикл:
+
+```
+IDLE/STOPPED ──start──▶ NAVIGATING ──arrived──▶ FARMING
+FARMING ──target──▶ TARGETING ──reached──▶ COLLECTING ──delay──▶ VERIFYING
+VERIFYING ──confirmed/unconfirmed──▶ FARMING
+```
+
+- `PAUSED` достижим из любого активного состояния. `pause()` снимает удерживаемые клавиши, приостанавливает маршрут (`RouteNavigator.suspend(now)`), не сбрасывает цель. `resume()` проверяет фокус и доступность захвата, сдвигает дедлайны на длительность паузы и возвращает сохранённое активное состояние.
+- `RECOVERING` — короткая переходная фаза обработки fault: освобождение ввода → событие `fault` → `STOPPED`. Автоматического возобновления движений после fault нет (безопаснее для MVP).
+- `STOPPED → NAVIGATING` разрешён для нового запуска после остановки. `start()` во время активной сессии запрещён (`InvalidTransitionError`).
+- Любой неизвестный/некорректный переход или внутреннее исключение в `tick()` → `_fault()`/`_force_stop()` → `STOPPED`.
+
+### Жизненный цикл
+
+- `Engine.start(profile)`: валидация/нормализация профиля → выбор маршрута → создание детектора (фабрика из профиля) → сброс статистики → переход в `NAVIGATING`.
+  - Ошибка конфигурации (`ConfigError`) выбрасывается до изменения состояния.
+  - Валидный профиль без маршрута/без детектора → `STOPPED`, событие `fault` (`route_unavailable`/`vision_error`).
+- `Engine.tick()`: проверка фокуса → проверка доступности захвата → кадр → детекция по состоянию → обработка состояния. Исключения превращаются в fault-код и безопасную остановку.
+- `Engine.stop()`: освобождение ввода → `STOPPED` → событие `stopped` (`emergency: false`).
+- `Engine.emergency_stop(reason)`: немедленное освобождение ввода → `STOPPED` → `stopped` (`emergency: true`), счётчик `emergency_stops`.
+
+## 4. Потоковый запуск
+
+`engine/runner.py: EngineRunner`:
+
+- очередь команд (`start`, `pause`, `resume`, `stop`, `emergency_stop`), daemon-поток, `wake`-событие и периодический `Engine.tick()` с `tick_interval_s`.
+- В `PAUSED` движок продолжает тикать, но выполняет только проверку фокуса; захват не вызывается.
+- Ошибки команд не убивают воркер: публикуется `fault` с `fault=command_error`.
+- `shutdown(timeout)` ставит `stop`, дожидается потока и закрывает адаптеры (`controller.close`, `capture.close`).
+- События доставляются из фонового потока; GUI-мост `_EngineEventBridge` использует Qt Signal, поэтому обработчик в GUI-потоке вызывается через queued connection.
+
+## 5. Компьютерное зрение (`vision/`)
+
+### 5.1 Реестр шаблонов
+
+`config/catalog.py: Catalog.load()`:
+
+- сканирует `assets/*.png` (верхний уровень), id = имя файла без расширения;
+- строит `TokenDefinition(id, label, asset_path, category)`;
+- категория — рабочая эвристика по имени файла (`bomb`, `boost`, `mark`, `gift`, `companion`, `fetch`, `wide_effect`, `token`), не заявление об игровых эффектах;
+- новые PNG автоматически становятся токенами без изменения кода; `ProfileStore.load*` и `Engine.start` нормализуют профиль, добавляя новые токены с `enabled=true, priority=50`.
+
+`assets/landmarks/*.png` — отдельная директория для визуальных ориентиров прибытия; id ориентира = имя файла. В поставке реальных ориентиров нет.
+
+### 5.2 TemplateMatcher
+
+`vision/matcher.py`:
+
+1. Шаблон читается Unicode-безопасно (`vision/image_io.py`: `np.fromfile` + `cv2.imdecode`), обрезается прозрачная рамка (alpha > 16).
+2. Для каждого масштаба из `scales` (профиль: по умолчанию `[0.75, 1.0]`) и каждого шаблона заранее готовятся:
+   - полноразмерные BGR + alpha-маска (`alpha >= 160` используется как `mask` для `TM_SQDIFF_NORMED`);
+   - grayscale-версия для быстрой проверки;
+   - уменьшенная grayscale-версия для coarse-этапа (`coarse_factor=0.4`).
+3. **Coarse pass**: кадр переводится в grayscale и уменьшается; для каждого шаблона ищутся локальные максимумы `1 - SQDIFF_NORMED` выше `coarse_threshold = threshold - coarse_threshold_margin` (по умолчанию `margin=0.05`), до `max_per_template` кандидатов.
+4. **Refinement**: кандидат переводится в полноразмерные координаты; в ROI вокруг него выполняется быстрая grayscale-проверка (`threshold - gray_refine_margin`, `margin=0.05`), затем цветовая проверка `TM_SQDIFF_NORMED` с alpha-маской. Итоговая уверенность = `1 - нормализованный SQDIFF` (0..1), порог `threshold`.
+5. **NMS**: результаты сортируются по уверенности; подавляются боксы с IoU > `nms_iou` (0.35), лимит `max_detections=128`.
+
+Почему так: точное сравнение с эталонами из `assets/` без обучения; alpha-маска исключает прозрачный фон; coarse-to-fine снижает стоимость полного перебора 50×2 шаблонов; цветовая проверка сохраняет устойчивость к фону. Ускоряться дальше можно кэшированием масштабов/шаблонов и ROI-детекцией, но это не входит в MVP.
+
+`TemplateTokenDetector.detect(frame)` возвращает `Observation(token_type, bbox, confidence, observed_at=frame.timestamp)`.
+
+### 5.3 Ограничения CV
+
+- Нет поворота/перспективных искажений/сильной окклюзии; масштаб только из `detection_scales`.
+- Похожие иконки могут давать ложные совпадения на пёстром фоне; порог 0.90 предварительный.
+- Реальная точность не измерена: для неё нужны размеченные кадры игры (precision/recall по типам, калибровка порога и масштабов).
+- Производительность зависит от разрешения/фона (см. `tools/benchmark_vision.py`, `docs/TESTING.md`).
+
+## 6. AI Gather и приоритеты (`gather/`)
+
+`TargetSelector`:
+
+- отбрасывает неизвестные/выключенные типы, наблюдения ниже `confidence_threshold`, устаревшие (`now - observed_at > stale_after_ms`), нефинитную стоимость;
+- стоимость по умолчанию — евклидово расстояние от центра кадра (якоря игрока) до центра наблюдения (`anchor_cost`); это **заглушка оценки навигации**, а не реальная длина пути;
+- ранжирование: больший `priority` → меньшая стоимость → большая `confidence` → тип/координаты (детерминированно);
+- переключение с текущей валидной цели: требуется прирост приоритета `>= switch_margin` и истечение `min_switch_interval_ms` с прошлого выбора/переключения; при `switch_margin=0` возможно переключение на равный приоритет, если кандидат ближе; если текущая цель пропала/выключена/устарела — выбирается лучшая доступная без ожидания cooldown;
+- возвращает обновлённое наблюдение текущей цели (координаты/уверенность обновляются каждый кадр).
+
+### Ограниченные повторы
+
+`Engine._failure_records` хранит записи о неудачных попытках в окрестности (`match_radius_px=64`):
+
+- каждая попытка клика увеличивает `attempts`;
+- после неподтверждённого результата включается `retry_cooldown_ms`;
+- при `attempts >= max_collect_attempts` цель исключается, пока она наблюдается; после исчезновения дольше `stale_after_ms` запись удаляется, и новое появление цели может быть обработано снова;
+- успешное подтверждение удаляет запись.
+
+Это предотвращает бесконтрольный повтор команд.
+
+## 7. Проверка результата (`gather/verifier.py`)
+
+`FrameChangeVerifier.verify(before_image, after_image, target, after_observations)`:
+
+1. Проверяет, осталась ли цель видна рядом с прежним bbox (`token_type`, радиус `max(8, 0.3*max(w,h))` или IoU ≥ 0.15). Если да — `target_still_visible`, не подтверждено.
+2. Считает среднюю абсолютную разницу grayscale кадров (0..1), **исключая** расширенный bbox цели (margin 8 px), чтобы исчезновение самой цели не считалось «наблюдаемым изменением».
+3. Подтверждает только если цель не видна **и** `scene_change >= min_scene_change` (по умолчанию 0.015).
+
+Это геометрическая эвристика MVP: она отделяет «токен просто исчез» от «в сцене что-то изменилось», но не знает игровой механики; порог нужно калибровать на реальных записях. Подтверждённые и неподтверждённые результаты раздельно учитываются в `SessionStats` и журнале.
+
+## 8. Навигация (`navigation/`)
+
+- `select_route(field, cannon_enabled)`:
+  - пушка включена → пушечный маршрут, иначе пеший, иначе ошибка;
+  - пушка выключена → только пеший, иначе `RouteUnavailableError`.
+- `RouteNavigator` исполняет шаги (`tap`, `hold`, `wait`, `click`) по одному за `tick`, без `sleep`:
+  - `hold` удерживает клавишу между тиками и отпускает по истечении `duration_ms`;
+  - `arrival_landmark` проверяется каждый тик; при появлении маршрут завершается досрочно, удерживаемая клавиша отпускается;
+  - если ориентир не появился за `arrival_timeout_ms` (или шаги не завершились) → `OrientationLostError` → fault `orientation_lost` → safe stop;
+  - `suspend(now)`/`resume(now)`: отпускает активную клавишу, текущий шаг перезапускается, дедлайн сдвигается на длительность паузы;
+  - `abort()`: отпускает активную клавишу.
+- `TargetNavigator`: за один тик перемещает курсор к экранной цели не более чем на `max_step_px=240`, возвращает `True` при попадании в `tolerance_px=12`; каждый тик использует свежие координаты цели (коррекция направления).
+- Застревание: `targeting_timeout_ms` (по умолчанию 4000) → `StuckError` → `RECOVERING → STOPPED`.
+
+Маршруты в `config/data/fields.json` — иллюстративные заготовки, требующие замены после проверки в разрешённой среде.
+
+## 9. Безопасность ввода
+
+- `PynputController` отслеживает нажатые клавиши в `_held`; `release_all()` пытается отпустить все и только затем агрегирует ошибки; `tap_key` при ошибке release пытается очистить состояние повторно.
+- Движок вызывает `controller.release_all()` при: `pause`, `stop`, `emergency_stop`, любом fault, ошибке старта.
+- При ошибке ввода/освобождения во время паузы пауза не считается успешной — выполняется safe stop.
+- Никаких инъекций в процесс игры, обхода античита, скрытия автоматизации; только OS-ввод через pynput после явного `--allow-real-input`.
+
+## 10. Конфигурация и профили
+
+- Модели: `config/models.py` (dataclasses + явная валидация, `ConfigError`).
+- `ProfileStore`: атомарная запись (временный файл в той же директории + `os.replace`), UTF-8 JSON, список профилей, загрузка по имени или пути.
+- Поля и маршруты: `config/data/fields.json` (можно заменить/расширить без изменения кода).
+- Новые токены: PNG в `assets/`.
+- Новые ориентиры: PNG в `assets/landmarks/`.
+
+## 11. GUI (`ui/`)
+
+`MainWindow` не содержит игровой логики:
+
+- читает/применяет `Profile` к виджетам, формирует профиль через `normalize_profile`+`validate_profile`;
+- `EngineRunner.start(profile)` по кнопке «Старт»; пауза/продолжение/стоп/аварийная остановка — соответствующие команды;
+- подписан на события через `_EngineEventBridge`;
+- обновляет статус, счётчики (из `engine.stats`), журнал, список наблюдений и предпросмотр (аннотированный последний кадр через `vision.annotate_frame`);
+- во время активной/приостановленной сессии элементы конфигурации блокируются;
+- `closeEvent` вызывает `RuntimeBundle.close()` → `EngineRunner.shutdown()` → безопасная остановка и освобождение ввода.
+
+## 12. Runtime-режимы (`engine/runtime.py`)
+
+- `simulate`: `SyntheticWorld` + `CallableCapture` + `SimulatedController`, реальное зрение OpenCV, `AlwaysFocusedMonitor`.
+- `replay`: `RecordedFramesCapture` + `SimulatedController` (никогда не шлёт реальный ввод), `AlwaysFocusedMonitor`.
+- `real`: требует `--allow-real-input` и `--window-title`; `MSSScreenCapture`, `PynputController`, платформенный `FocusMonitor`.
+- Во всех режимах создаётся `EventJournal` (файл или память) и `TemplateLandmarkDetector` из `assets/landmarks/`.
+
+## 13. Опциональный Roblox API (`roblox_api/`)
+
+Read-only клиент Open Cloud v2 (`get_universe`, `get_place`) через HTTPX с ключом из `ROBLOX_OPEN_CLOUD_API_KEY`; не является зависимостью движка; методов управления персонажем нет. Подробнее — [docs/ROBLOX_API.md](docs/ROBLOX_API.md).
+
+## 14. Известные архитектурные ограничения
+
+- `Engine` использует один RLock на сессию; долгая детекция задерживает выполнение следующей команды (но не блокирует GUI-поток). Аварийная остановка в очереди обрабатывается после текущего тика; на реальных кадрах с медленным CV задержка может быть заметна. Для MVP это документировано; дальнейшее улучшение — прерываемый захват/детекция и отдельный safety-канал освобождения ввода.
+- Проверка результата и оценка расстояния — эвристики, не связанные с игровой механикой.
+- `RobloxOpenCloudClient` не проверялся против живого API (только MockTransport).
+- Нет хранения/редактирования маршрутов в GUI (по ТЗ каталог задаётся конфигурацией).

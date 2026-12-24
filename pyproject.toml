@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "phoenix-bees-farm-macro"
+version = "0.1.0"
+description = "Backend-first Bees Farm (Roblox) automation MVP: OpenCV vision, AI Gather priorities, navigation, safe controller and minimal PySide6 GUI"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0",
+    "opencv-python>=4.10",
+    "PySide6>=6.7",
+    "mss>=9.0",
+    "pynput>=1.7",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-timeout>=2.3",
+]
+macos = [
+    # Optional: macOS focus monitor (NSWorkspace) needs PyObjC at runtime.
+    "pyobjc-framework-Cocoa>=10.0",
+]
+build = [
+    "pyinstaller>=6.0",
+]
+
+[project.scripts]
+phoenix-macro = "engine.cli:main"
+bees-farm-macro = "engine.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = [
+    "config*",
+    "capture*",
+    "vision*",
+    "gather*",
+    "navigation*",
+    "controller*",
+    "engine*",
+    "telemetry*",
+    "ui*",
+    "roblox_api*",
+]
+exclude = ["tests*", "assets*", "docs*", "profiles*"]
+
+[tool.setuptools.package-data]
+config = ["data/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"
+markers = [
+    "slow: slower end-to-end tests",
+]

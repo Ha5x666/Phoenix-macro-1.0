@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "_comment": "EXAMPLE/ILLUSTRATIVE routes only. Keys, timings, landmarks and cannon usage are not verified against the live game and must be calibrated in an allowed test environment. arrival_landmark is null because no real landmark templates have been collected yet.",
+  "fields": [
+    {
+      "id": "pine_field",
+      "name": "Сосновое поле (Pine Field)",
+      "description": "Пример поля из обсуждения: доступны пеший маршрут и маршрут с пушкой. Клавиши и тайминги — заготовка.",
+      "routes": [
+        {
+          "id": "pine_field_walk",
+          "method": "walk",
+          "description": "Иллюстративный пеший маршрут (заготовка, требует проверки в игре).",
+          "arrival_landmark": null,
+          "arrival_timeout_ms": 12000,
+          "steps": [
+            {"action": "hold", "key": "w", "duration_ms": 400, "description": "Идти вперёд"},
+            {"action": "wait", "duration_ms": 150, "description": "Пауза стабилизации"},
+            {"action": "hold", "key": "w", "duration_ms": 600, "description": "Продолжить движение к полю"}
+          ]
+        },
+        {
+          "id": "pine_field_cannon",
+          "method": "cannon",
+          "description": "Иллюстративный маршрут с игровой пушкой (заготовка, требует проверки в игре).",
+          "arrival_landmark": null,
+          "arrival_timeout_ms": 12000,
+          "steps": [
+            {"action": "tap", "key": "1", "description": "Иллюстративно: активировать пушку"},
+            {"action": "wait", "duration_ms": 250, "description": "Ожидание срабатывания"},
+            {"action": "hold", "key": "w", "duration_ms": 500, "description": "Иллюстративно: движение после выстрела"}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dandelion_field",
+      "name": "Поле одуванчиков (Dandelion Field)",
+      "description": "Пример поля из обсуждения: пеший маршрут.",
+      "routes": [
+        {
+          "id": "dandelion_field_walk",
+          "method": "walk",
+          "description": "Иллюстративный пеший маршрут (заготовка, требует проверки в игре).",
+          "arrival_landmark": null,
+          "arrival_timeout_ms": 12000,
+          "steps": [
+            {"action": "hold", "key": "w", "duration_ms": 450, "description": "Идти вперёд"},
+            {"action": "hold", "key": "d", "duration_ms": 250, "description": "Иллюстративно: поворот"},
+            {"action": "hold", "key": "w", "duration_ms": 550, "description": "Идти к полю"}
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,277 @@
+{
+  "schema_version": 1,
+  "name": "mass_gather_example",
+  "field_id": "dandelion_field",
+  "cannon_enabled": false,
+  "tokens": [
+    {
+      "token_type": "baby_love",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "beamstorm",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "bear_morph",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "beesmas_cheer",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "blue_bomb",
+      "enabled": true,
+      "priority": 40
+    },
+    {
+      "token_type": "blue_boost",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "bomb_sync",
+      "enabled": true,
+      "priority": 95
+    },
+    {
+      "token_type": "buzz_bomb",
+      "enabled": true,
+      "priority": 40
+    },
+    {
+      "token_type": "festive_blessing",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "festive_gift",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "festive_mark",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "fetch",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "flame_fuel",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "focus",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "fuzz_bombs",
+      "enabled": true,
+      "priority": 40
+    },
+    {
+      "token_type": "glitch",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "glob",
+      "enabled": true,
+      "priority": 88
+    },
+    {
+      "token_type": "gumdrop_barrage",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "haste",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "honey_gift",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "honey_mark",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "impale",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "inferno",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "inflate_balloons",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "inspire",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "map_corruption",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "mark_surge",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "melody",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "mind_hack",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "pollen_haze",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "pollen_mark",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "precise_mark",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "pulse",
+      "enabled": true,
+      "priority": 95
+    },
+    {
+      "token_type": "puppy_love",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "rage",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "rain_cloud",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "red_bomb",
+      "enabled": true,
+      "priority": 40
+    },
+    {
+      "token_type": "red_boost",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "reindeer_fetch",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "scratch",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "smile",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "snowglobe_shake",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "summon_frog",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "surprise_party",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "tabby_love",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "target_practice",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "token_link",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "tornado",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "triangulate",
+      "enabled": true,
+      "priority": 50
+    },
+    {
+      "token_type": "white_boost",
+      "enabled": true,
+      "priority": 50
+    }
+  ],
+  "detection": {
+    "confidence_threshold": 0.9,
+    "stale_after_ms": 1000,
+    "scales": [
+      0.75,
+      1.0
+    ]
+  },
+  "targeting": {
+    "switch_margin": 5,
+    "min_switch_interval_ms": 800,
+    "collect_action_ms": 120,
+    "max_collect_attempts": 2,
+    "retry_cooldown_ms": 1000,
+    "targeting_timeout_ms": 4000
+  },
+  "verification": {
+    "min_scene_change": 0.015
+  }
+}

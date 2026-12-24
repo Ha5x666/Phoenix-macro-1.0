@@ -5,8 +5,9 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, replace
-from typing import Any, Callable
+from collections import Counter
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Mapping
 
 
 @dataclass(frozen=True)
@@ -20,6 +21,11 @@ class VisionMetricsSnapshot:
     threshold: float = 0.0
     detected_count: int = 0
     missed_frames: int = 0
+    p95_ms: float = 0.0
+    full_scan_ms: float = 0.0
+    tracking_ms: float = 0.0
+    roi_used: bool = False
+    class_counts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -32,6 +38,11 @@ class VisionMetricsSnapshot:
             "threshold": round(float(self.threshold), 4),
             "detected_count": int(self.detected_count),
             "missed_frames": int(self.missed_frames),
+            "p95_ms": round(float(self.p95_ms), 2),
+            "full_scan_ms": round(float(self.full_scan_ms), 2),
+            "tracking_ms": round(float(self.tracking_ms), 2),
+            "roi_used": bool(self.roi_used),
+            "class_counts": dict(sorted(self.class_counts.items())),
         }
 
 
@@ -65,6 +76,10 @@ class VisionMetricsTracker:
         self._frames = 0
         self._missed = 0
         self._last: VisionMetricsSnapshot | None = None
+        self._last_full_scan_ms = 0.0
+        self._last_tracking_ms = 0.0
+        self._last_roi_used = False
+        self._class_counts: Counter[str] = Counter()
 
     def configure(self, *, threshold: float | None = None, template_count: int | None = None) -> None:
         with self._lock:
@@ -87,6 +102,10 @@ class VisionMetricsTracker:
             self._frames = 0
             self._missed = 0
             self._last = None
+            self._last_full_scan_ms = 0.0
+            self._last_tracking_ms = 0.0
+            self._last_roi_used = False
+            self._class_counts.clear()
 
     def record(
         self,
@@ -97,6 +116,10 @@ class VisionMetricsTracker:
         detected_count: int = 0,
         now: float | None = None,
         interval_s: float | None = None,
+        full_scan_ms: float | None = None,
+        tracking_ms: float | None = None,
+        roi_used: bool = False,
+        class_counts: Mapping[str, int] | None = None,
     ) -> VisionMetricsSnapshot:
         capture_s = max(0.0, float(capture_s))
         process_s = max(0.0, float(process_s))
@@ -110,6 +133,13 @@ class VisionMetricsTracker:
             self._frames += 1
             self._timestamps.append(current)
             self._process_ms.append(process_s * 1000.0)
+            if full_scan_ms is not None:
+                self._last_full_scan_ms = float(full_scan_ms)
+            if tracking_ms is not None:
+                self._last_tracking_ms = float(tracking_ms)
+            self._last_roi_used = bool(roi_used)
+            if class_counts is not None:
+                self._class_counts = Counter({str(k): int(v) for k, v in class_counts.items()})
             timestamps = list(self._timestamps)
             if len(timestamps) >= 2:
                 span = timestamps[-1] - timestamps[0]
@@ -119,6 +149,9 @@ class VisionMetricsTracker:
                 capture_fps = 1.0 / cycle if cycle > 1e-9 else 0.0
             mean_process_s = (sum(self._process_ms) / len(self._process_ms)) / 1000.0
             process_fps = 1.0 / mean_process_s if mean_process_s > 1e-9 else capture_fps
+            ordered = sorted(self._process_ms)
+            p95_index = min(len(ordered) - 1, max(0, int(round(0.95 * (len(ordered) - 1)))))
+            p95_ms = ordered[p95_index] if ordered else 0.0
             snapshot = VisionMetricsSnapshot(
                 frames=self._frames,
                 capture_fps=capture_fps,
@@ -129,6 +162,11 @@ class VisionMetricsTracker:
                 threshold=self._threshold,
                 detected_count=int(detected_count),
                 missed_frames=self._missed,
+                p95_ms=p95_ms,
+                full_scan_ms=self._last_full_scan_ms,
+                tracking_ms=self._last_tracking_ms,
+                roi_used=self._last_roi_used,
+                class_counts=dict(sorted(self._class_counts.items())),
             )
             self._last = snapshot
             return snapshot

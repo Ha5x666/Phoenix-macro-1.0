@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -35,6 +36,7 @@ from PySide6.QtWidgets import (
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -71,7 +73,11 @@ from telemetry.export import (
     default_export_path,
     export_diagnostics_bundle,
 )
+from ui.notifications import DetectionNotifier
+from ui.overlay import OverlayItem, OverlayWindow, overlay_support
+from ui.preview import PreviewLabel
 from vision.annotate import annotate_frame
+from vision.annotation import AnnotationSession
 from vision.diagnostics import DiagnosticRecorder, save_frame_snapshot
 
 logger = logging.getLogger("phoenix.ui")
@@ -156,6 +162,19 @@ class MainWindow(QMainWindow):
         self._last_target_display: str | None = None
         self._pending_start_at_field = False
         self._pending_single_target = False
+        self._selected_object_index: int | None = None
+        self._display_observations: list[Any] = []
+        self._preview_frame: Any = None
+        self._preview_observations: list[Any] = []
+        self._preview_proposed: Any = None
+        self._preview_lost: list[Any] = []
+        self._overlay_window: OverlayWindow | None = None
+        self._notifier = DetectionNotifier(enabled=True, min_interval_s=2.0)
+        self._annotation_session: AnnotationSession | None = None
+        self._annotation_frame: Any = None
+        self._pending_manual_token: str | None = None
+        self._overlay_warning_logged = False
+        self._updating_filter_combo = False
 
         self._bridge = _GuiBridge(self)
         self._bridge.engine_event.connect(self._on_engine_event)
@@ -261,15 +280,12 @@ class MainWindow(QMainWindow):
         profile_layout.addWidget(self.real_check_button, 8, 3)
 
         self.threshold_label = QLabel(self.profile_group)
-        profile_layout.addWidget(self.threshold_label, 9, 0)
         self.threshold_spin = QDoubleSpinBox(self.profile_group)
         self.threshold_spin.setRange(0.50, 1.00)
         self.threshold_spin.setSingleStep(0.01)
         self.threshold_spin.setDecimals(2)
         self.threshold_spin.setValue(self._base_profile.confidence_threshold)
-        profile_layout.addWidget(self.threshold_spin, 9, 1)
         self.threshold_hint_label = QLabel(self.profile_group)
-        profile_layout.addWidget(self.threshold_hint_label, 9, 2, 1, 2)
         left_layout.addWidget(self.profile_group)
 
         self.field_group = QGroupBox(left)
@@ -387,12 +403,14 @@ class MainWindow(QMainWindow):
         right = QWidget(splitter)
         right_layout = QVBoxLayout(right)
 
-        buttons = QHBoxLayout()
-        self.start_button = QPushButton(right)
-        self.pause_button = QPushButton(right)
-        self.resume_button = QPushButton(right)
-        self.stop_button = QPushButton(right)
-        self.emergency_button = QPushButton(right)
+        self.actions_widget = QWidget(right)
+        buttons = QHBoxLayout(self.actions_widget)
+        buttons.setContentsMargins(0, 0, 0, 0)
+        self.start_button = QPushButton(self.actions_widget)
+        self.pause_button = QPushButton(self.actions_widget)
+        self.resume_button = QPushButton(self.actions_widget)
+        self.stop_button = QPushButton(self.actions_widget)
+        self.emergency_button = QPushButton(self.actions_widget)
         self.emergency_button.setStyleSheet("QPushButton { color: #b00020; font-weight: bold; }")
         for button in (
             self.start_button,
@@ -402,7 +420,7 @@ class MainWindow(QMainWindow):
             self.emergency_button,
         ):
             buttons.addWidget(button)
-        right_layout.addLayout(buttons)
+        right_layout.addWidget(self.actions_widget)
 
         self.state_group = QGroupBox(right)
         state_layout = QGridLayout(self.state_group)
@@ -461,10 +479,10 @@ class MainWindow(QMainWindow):
         diag_controls.addWidget(self.save_diag_frames_check)
         diag_controls.addStretch(1)
         preview_layout.addLayout(diag_controls)
-        self.preview_label = QLabel(self.preview_group)
+        self.preview_label = PreviewLabel(self.preview_group)
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_label.setMinimumSize(320, 190)
-        self.preview_label.setMaximumHeight(250)
+        self.preview_label.setMinimumSize(480, 300)
+        self.preview_label.setMaximumHeight(520)
         self.preview_label.setStyleSheet("background-color: #111; color: #bbb;")
         preview_layout.addWidget(self.preview_label)
         right_layout.addWidget(self.preview_group)
@@ -472,8 +490,11 @@ class MainWindow(QMainWindow):
         self.objects_group = QGroupBox(right)
         objects_layout = QVBoxLayout(self.objects_group)
         self.objects_list = QListWidget(self.objects_group)
-        self.objects_list.setMaximumHeight(95)
+        self.objects_list.setMaximumHeight(150)
         objects_layout.addWidget(self.objects_list)
+        self.object_detail_label = QLabel(self.objects_group)
+        self.object_detail_label.setWordWrap(True)
+        objects_layout.addWidget(self.object_detail_label)
         right_layout.addWidget(self.objects_group)
 
         self.log_group = QGroupBox(right)
@@ -498,6 +519,130 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([570, 720])
+
+        # ----- CV-02 controls and tabbed layout
+        self.cv_settings_group = QGroupBox(root)
+        cv_settings_layout = QGridLayout(self.cv_settings_group)
+        self.token_filter_label = QLabel(self.cv_settings_group)
+        cv_settings_layout.addWidget(self.token_filter_label, 0, 0)
+        self.token_filter_combo = QComboBox(self.cv_settings_group)
+        cv_settings_layout.addWidget(self.token_filter_combo, 0, 1, 1, 3)
+        cv_settings_layout.addWidget(self.threshold_label, 1, 0)
+        cv_settings_layout.addWidget(self.threshold_spin, 1, 1)
+        cv_settings_layout.addWidget(self.threshold_hint_label, 1, 2, 1, 2)
+        self.overlay_check = QCheckBox(self.cv_settings_group)
+        cv_settings_layout.addWidget(self.overlay_check, 2, 0, 1, 2)
+        self.notifications_check = QCheckBox(self.cv_settings_group)
+        self.notifications_check.setChecked(True)
+        cv_settings_layout.addWidget(self.notifications_check, 2, 2)
+        self.notify_filter_label = QLabel(self.cv_settings_group)
+        cv_settings_layout.addWidget(self.notify_filter_label, 3, 0)
+        self.notify_filter_combo = QComboBox(self.cv_settings_group)
+        cv_settings_layout.addWidget(self.notify_filter_combo, 3, 1, 1, 2)
+        self.overlay_status_label = QLabel(self.cv_settings_group)
+        self.overlay_status_label.setWordWrap(True)
+        cv_settings_layout.addWidget(self.overlay_status_label, 4, 0, 1, 4)
+        self.cv_diagnostics_label = QLabel(self.cv_settings_group)
+        self.cv_diagnostics_label.setWordWrap(True)
+        cv_settings_layout.addWidget(self.cv_diagnostics_label, 5, 0, 1, 4)
+
+        self.annotation_group = QGroupBox(root)
+        annotation_layout = QVBoxLayout(self.annotation_group)
+        annotation_buttons = QGridLayout()
+        self.annotation_save_button = QPushButton(self.annotation_group)
+        self.annotation_correct_button = QPushButton(self.annotation_group)
+        self.annotation_false_button = QPushButton(self.annotation_group)
+        self.annotation_relabel_button = QPushButton(self.annotation_group)
+        self.annotation_add_button = QPushButton(self.annotation_group)
+        self.annotation_save_json_button = QPushButton(self.annotation_group)
+        annotation_buttons.addWidget(self.annotation_save_button, 0, 0)
+        annotation_buttons.addWidget(self.annotation_correct_button, 0, 1)
+        annotation_buttons.addWidget(self.annotation_false_button, 0, 2)
+        annotation_buttons.addWidget(self.annotation_relabel_button, 1, 0)
+        annotation_buttons.addWidget(self.annotation_add_button, 1, 1)
+        annotation_buttons.addWidget(self.annotation_save_json_button, 1, 2)
+        annotation_layout.addLayout(annotation_buttons)
+        manual_row = QHBoxLayout()
+        self.manual_token_label = QLabel(self.annotation_group)
+        manual_row.addWidget(self.manual_token_label)
+        self.manual_token_combo = QComboBox(self.annotation_group)
+        manual_row.addWidget(self.manual_token_combo, 1)
+        annotation_layout.addLayout(manual_row)
+        self.annotation_status_label = QLabel(self.annotation_group)
+        self.annotation_status_label.setWordWrap(True)
+        annotation_layout.addWidget(self.annotation_status_label)
+
+        self.notifications_label = QLabel(root)
+        self.notifications_label.setWordWrap(True)
+        self.notifications_label.setStyleSheet("QLabel { padding: 4px; background: #223; color: #fff; }")
+        self.notifications_label.setVisible(False)
+
+        self.detection_history_group = QGroupBox(root)
+        history_layout = QVBoxLayout(self.detection_history_group)
+        self.detection_history_list = QListWidget(self.detection_history_group)
+        history_layout.addWidget(self.detection_history_list)
+
+        self.preview_label.frameClicked.connect(self._on_preview_frame_clicked)
+        self.preview_label.regionSelected.connect(self._on_manual_region_selected)
+        self.objects_list.currentRowChanged.connect(self._on_object_selected)
+
+        # Detach groups from the old two-column panels and place them in tabs.
+        for layout in (left_layout, right_layout):
+            for widget in (
+                self.profile_group,
+                self.field_group,
+                self.calibration_group,
+                self.controller_diag_group,
+                self.tokens_group,
+                self.state_group,
+                self.preview_group,
+                self.objects_group,
+                self.log_group,
+                self.actions_widget,
+            ):
+                index = layout.indexOf(widget)
+                if index >= 0:
+                    layout.takeAt(index)
+        outer.removeWidget(splitter)
+        splitter.setParent(None)
+        splitter.hide()
+        outer.addWidget(self.actions_widget)
+        self.tabs = QTabWidget(root)
+        outer.addWidget(self.tabs, 1)
+
+        self.overview_tab = QWidget(self.tabs)
+        overview_layout = QVBoxLayout(self.overview_tab)
+        overview_layout.addWidget(self.notifications_label)
+        overview_layout.addWidget(self.state_group)
+        overview_layout.addStretch(1)
+
+        self.vision_tab = QWidget(self.tabs)
+        vision_layout = QVBoxLayout(self.vision_tab)
+        vision_layout.addWidget(self.cv_settings_group)
+        vision_layout.addWidget(self.preview_group)
+        vision_layout.addWidget(self.objects_group)
+        vision_layout.addWidget(self.annotation_group)
+
+        self.control_tab = QWidget(self.tabs)
+        control_layout = QVBoxLayout(self.control_tab)
+        control_layout.addWidget(self.calibration_group)
+        control_layout.addWidget(self.controller_diag_group)
+        control_layout.addStretch(1)
+
+        self.farm_tab = QWidget(self.tabs)
+        farm_layout = QVBoxLayout(self.farm_tab)
+        farm_layout.addWidget(self.profile_group)
+        farm_layout.addWidget(self.field_group)
+        farm_layout.addWidget(self.tokens_group, 1)
+
+        self.diagnostics_tab = QWidget(self.tabs)
+        diagnostics_layout = QVBoxLayout(self.diagnostics_tab)
+        diagnostics_layout.addWidget(self.log_group, 1)
+        diagnostics_layout.addWidget(self.detection_history_group)
+
+        for page in (self.overview_tab, self.vision_tab, self.control_tab, self.farm_tab, self.diagnostics_tab):
+            self.tabs.addTab(page, "")
+        self.tabs.setCurrentIndex(0)
 
     def _connect_dynamic_signals(self) -> None:
         self.start_button.clicked.connect(self._start_clicked)
@@ -528,6 +673,16 @@ class MainWindow(QMainWindow):
         self.copy_journal_button.clicked.connect(self._copy_journal_clicked)
         self.clear_journal_button.clicked.connect(self._clear_journal_clicked)
         self.export_diagnostics_button.clicked.connect(self._export_diagnostics_clicked)
+        self.token_filter_combo.currentIndexChanged.connect(self._on_token_filter_changed)
+        self.overlay_check.toggled.connect(self._on_overlay_toggled)
+        self.notifications_check.toggled.connect(self._update_notifier_settings)
+        self.notify_filter_combo.currentIndexChanged.connect(self._update_notifier_settings)
+        self.annotation_save_button.clicked.connect(self._annotation_save_frame_clicked)
+        self.annotation_correct_button.clicked.connect(self._annotation_correct_clicked)
+        self.annotation_false_button.clicked.connect(self._annotation_false_clicked)
+        self.annotation_relabel_button.clicked.connect(self._annotation_relabel_clicked)
+        self.annotation_add_button.clicked.connect(self._annotation_add_clicked)
+        self.annotation_save_json_button.clicked.connect(self._annotation_save_json_clicked)
         self.apply_calibration_button.clicked.connect(self._apply_calibration_clicked)
         self.movement_test_button.clicked.connect(self._movement_test_clicked)
         self.single_collect_button.clicked.connect(self._single_collect_test_clicked)
@@ -597,6 +752,32 @@ class MainWindow(QMainWindow):
     def _retranslate_ui(self) -> None:
         loc = self.loc
         self.setWindowTitle(loc.t("app.window_title"))
+        if hasattr(self, "tabs"):
+            for index, key in enumerate(
+                ("tab.overview", "tab.computer_vision", "tab.control", "tab.autofarm", "tab.diagnostics")
+            ):
+                self.tabs.setTabText(index, loc.t(key))
+            self.cv_settings_group.setTitle(loc.t("group.cv_settings"))
+            self.token_filter_label.setText(loc.t("label.token_filter"))
+            self.token_filter_combo.setToolTip(loc.t("tooltip.token_filter"))
+            self.overlay_check.setText(loc.t("checkbox.overlay"))
+            self.overlay_check.setToolTip(loc.t("tooltip.overlay"))
+            self.notifications_check.setText(loc.t("checkbox.notifications"))
+            self.notify_filter_label.setText(loc.t("label.notify_filter"))
+            self.annotation_group.setTitle(loc.t("group.annotation"))
+            self.annotation_save_button.setText(loc.t("button.annotation_save_frame"))
+            self.annotation_correct_button.setText(loc.t("button.annotation_correct"))
+            self.annotation_false_button.setText(loc.t("button.annotation_false"))
+            self.annotation_relabel_button.setText(loc.t("button.annotation_relabel"))
+            self.annotation_add_button.setText(loc.t("button.annotation_add"))
+            self.annotation_save_json_button.setText(loc.t("button.annotation_save_json"))
+            self.manual_token_label.setText(loc.t("label.manual_token"))
+            self.detection_history_group.setTitle(loc.t("group.detection_history"))
+            self._refresh_token_filter_combos()
+            self._update_annotation_status()
+            self._update_overlay_status()
+            self._update_object_detail()
+            self._update_diag_metrics_raw()
         self.profile_group.setTitle(loc.t("group.profile_mode"))
         self.profile_label.setText(loc.t("label.profile"))
         self.save_profile_button.setText(loc.t("button.save"))
@@ -863,6 +1044,7 @@ class MainWindow(QMainWindow):
         )
         self.roi_edit.setText(",".join(f"{float(v):.3f}" for v in profile.detection_roi))
         self.threshold_spin.setValue(profile.confidence_threshold)
+        self._select_token_filter_from_profile(profile)
         settings = profile.token_map()
         for token_id in self.catalog.token_order:
             setting = settings.get(token_id) or TokenSetting(token_id, True, 50)
@@ -922,6 +1104,14 @@ class MainWindow(QMainWindow):
                 and abs(anchor[1] - base_anchor[1]) <= 1e-9
             )
             profile.movement = replace(profile.movement, player_anchor=anchor, calibrated=calibrated)
+        if hasattr(self, "token_filter_combo"):
+            data = self.token_filter_combo.currentData()
+            if data and str(data) != "all":
+                profile.token_filter_mode = "single"
+                profile.token_filter_id = str(data)
+            else:
+                profile.token_filter_mode = "all"
+                profile.token_filter_id = None
         profile.tokens = [
             TokenSetting(
                 token_id,
@@ -1267,6 +1457,7 @@ class MainWindow(QMainWindow):
     def _stop_live(self, reason: str = "user_stop") -> None:
         session = self._live_session
         self._live_session = None
+        self._hide_overlay_window()
         if session is not None:
             try:
                 session.stop()
@@ -1286,6 +1477,7 @@ class MainWindow(QMainWindow):
     def _dispose_live(self) -> None:
         session = self._live_session
         self._live_session = None
+        self._hide_overlay_window()
         if session is not None:
             if self._diag_recorder is not None:
                 try:
@@ -1310,8 +1502,10 @@ class MainWindow(QMainWindow):
         self._live_snapshot = snapshot
         self._live_error = None
         proposed = snapshot.proposed.observation if snapshot.proposed is not None else None
-        self._update_preview(snapshot.frame, snapshot.observations, proposed)
-        self._set_objects(snapshot.observations, proposed)
+        lost = list(getattr(snapshot, "lost_observations", ()) or ())
+        self._update_preview(snapshot.frame, snapshot.observations, proposed, lost)
+        self._set_objects(snapshot.observations, proposed, lost)
+        self._process_detection_events(list(snapshot.observations), lost)
         if snapshot.proposed is not None:
             target = snapshot.proposed
             summary = self.loc.t(
@@ -1561,6 +1755,8 @@ class MainWindow(QMainWindow):
             self.target_info_label.setText(self.loc.t("label.target_info", value=self.loc.t("value.none")))
         elif event.kind == EventKind.TARGETS_OBSERVED:
             self._refresh_engine_preview()
+            if self.engine is not None:
+                self._process_detection_events(list(self.engine.last_observations))
         if event.kind == EventKind.FAULT:
             self._backend_error = str(event.data.get("fault") or "fault")
             self._waiting_focus = False
@@ -1580,17 +1776,25 @@ class MainWindow(QMainWindow):
         self.objects_list.clear()
         self._update_found_count(0)
 
-    def _set_objects(self, observations: list[Any], proposed: Any = None) -> None:
+    def _set_objects(self, observations: list[Any], proposed: Any = None, lost: list[Any] | None = None) -> None:
+        self.objects_list.blockSignals(True)
         self.objects_list.clear()
+        self._selected_object_index = None
+        active = list(observations or [])
+        lost_list = list(lost or [])
+        self._display_observations = active + lost_list
         proposed_obs = getattr(proposed, "observation", proposed)
         proposed_key = None
         if proposed_obs is not None:
             proposed_key = (proposed_obs.token_type, proposed_obs.bbox)
-        for obs in observations:
+        for obs in self._display_observations:
             marker = ""
             if proposed_key is not None and (obs.token_type, obs.bbox) == proposed_key:
                 marker = self.loc.t("object.target_marker")
             bx, by, bw, bh = obs.bbox
+            status = str(getattr(obs, "status", "candidate") or "candidate")
+            status_text = self.loc.t(f"status.class.{status}")
+            track_id = getattr(obs, "track_id", None)
             row = self.loc.t(
                 "object.row",
                 marker=marker,
@@ -1603,9 +1807,17 @@ class MainWindow(QMainWindow):
                 "object.details",
                 bbox=f"{bx},{by},{bw},{bh}",
                 scale=float(getattr(obs, "scale", 1.0) or 1.0),
+            ) + self.loc.t(
+                "object.meta",
+                track=track_id if track_id is not None else self.loc.t("value.none"),
+                status=status_text,
             )
             self.objects_list.addItem(row)
-        self._update_found_count(len(observations))
+        self.objects_list.blockSignals(False)
+        self._update_found_count(len(active))
+        if lost_list:
+            self.objects_count_label.setText(self.loc.t("label.found_count_lost", count=len(active), lost=len(lost_list)))
+        self._update_object_detail()
 
     def _refresh_engine_preview(self) -> None:
         if self.engine is None:
@@ -1614,8 +1826,10 @@ class MainWindow(QMainWindow):
         frame = self.engine.last_frame
         if frame is None:
             return
-        self._update_preview(frame, observations, None)
-        self._set_objects(observations, None)
+        lost = list(getattr(self.engine._detector, "lost_observations", ()) or []) if getattr(self.engine, "_detector", None) is not None else []
+        self._update_preview(frame, observations, None, lost)
+        self._set_objects(observations, None, lost)
+        self._process_detection_events(list(observations), lost)
         self._last_preview_key = self._frame_key(frame, observations)
 
     def _frame_key(self, frame: Any, observations: list[Any]) -> tuple:
@@ -1636,20 +1850,41 @@ class MainWindow(QMainWindow):
         if key == self._last_preview_key:
             return
         self._last_preview_key = key
-        self._update_preview(frame, observations, None)
+        lost = list(getattr(self.engine._detector, "lost_observations", ()) or []) if getattr(self.engine, "_detector", None) is not None else []
+        self._update_preview(frame, observations, None, lost)
+        self._set_objects(observations, None, lost)
+        self._process_detection_events(list(observations), lost)
         self._update_diag_metrics_label()
 
-    def _update_preview(self, frame: Any, observations: list[Any], proposed: Any = None) -> None:
+    def _update_preview(self, frame: Any, observations: list[Any], proposed: Any = None, lost: list[Any] | None = None) -> None:
         if frame is None:
             return
+        self._preview_frame = frame
+        self._preview_observations = list(observations or [])
+        self._preview_proposed = proposed
+        self._preview_lost = list(lost or [])
+        if not self.objects_list.count() and self._display_observations:
+            pass
         try:
-            annotated = annotate_frame(frame.image, observations, proposed)
+            display_names = {}
+            for obs in list(self._preview_observations) + self._preview_lost:
+                token_type = str(getattr(obs, "token_type", ""))
+                display_names[token_type] = self.loc.token_name(token_type)
+            annotated = annotate_frame(
+                frame.image,
+                self._preview_observations + self._preview_lost,
+                proposed,
+                display_names=display_names,
+                status_labels=self._status_labels(),
+                highlight_bbox=self._selected_bbox(),
+            )
             rgb = np.ascontiguousarray(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB))
             height, width = rgb.shape[:2]
             image = QImage(rgb.data, width, height, int(rgb.strides[0]), QImage.Format.Format_RGB888).copy()
             pixmap = QPixmap.fromImage(image)
-            target_w = max(120, self.preview_label.width() - 4)
-            target_h = max(90, self.preview_label.height() - 4)
+            self.preview_label.set_frame_size(int(frame.width), int(frame.height))
+            target_w = max(160, self.preview_label.width() - 4)
+            target_h = max(120, self.preview_label.height() - 4)
             self.preview_label.setPixmap(
                 pixmap.scaled(
                     QSize(target_w, target_h),
@@ -1657,6 +1892,7 @@ class MainWindow(QMainWindow):
                     Qt.TransformationMode.SmoothTransformation,
                 )
             )
+            self._update_overlay_window()
         except Exception:
             logger.exception("failed to update vision preview")
 
@@ -1794,6 +2030,21 @@ class MainWindow(QMainWindow):
         self.real_check_button.setEnabled(config_enabled and mode == "real")
         for button in (*self._diag_action_buttons.values(), self.diag_release_button):
             button.setEnabled(config_enabled)
+        for widget in (
+            self.token_filter_combo,
+            self.overlay_check,
+            self.notifications_check,
+            self.notify_filter_combo,
+            self.annotation_save_button,
+            self.annotation_correct_button,
+            self.annotation_false_button,
+            self.annotation_relabel_button,
+            self.annotation_add_button,
+            self.annotation_save_json_button,
+            self.manual_token_combo,
+        ):
+            widget.setEnabled(config_enabled or widget in (self.overlay_check,))
+        self._update_overlay_status()
         for widget in (
             self.player_anchor_edit,
             self.roi_edit,
@@ -2005,6 +2256,457 @@ class MainWindow(QMainWindow):
             )
         )
 
+    # ------------------------------------------------------------------ CV-02 filters / notifications / overlay / annotation
+    def _refresh_token_filter_combos(self) -> None:
+        if not hasattr(self, "token_filter_combo"):
+            return
+        loc = self.loc
+        self._updating_filter_combo = True
+        try:
+            for combo, first_label in (
+                (self.token_filter_combo, loc.t("filter.all_tokens")),
+                (self.notify_filter_combo, loc.t("filter.all_detected")),
+            ):
+                previous = combo.currentData() if combo.count() else None
+                combo.blockSignals(True)
+                combo.clear()
+                combo.addItem(first_label, "all")
+                for token_id in self.catalog.token_order:
+                    combo.addItem(loc.token_name(token_id), token_id)
+                if previous is not None:
+                    index = combo.findData(previous)
+                    combo.setCurrentIndex(index if index >= 0 else 0)
+                combo.blockSignals(False)
+            manual = self.manual_token_combo
+            previous_manual = manual.currentData() if manual.count() else None
+            manual.blockSignals(True)
+            manual.clear()
+            for token_id in self.catalog.token_order:
+                manual.addItem(loc.token_name(token_id), token_id)
+            if previous_manual is not None:
+                index = manual.findData(previous_manual)
+                if index >= 0:
+                    manual.setCurrentIndex(index)
+            manual.blockSignals(False)
+        finally:
+            self._updating_filter_combo = False
+
+    def _select_token_filter_from_profile(self, profile: Profile) -> None:
+        if not hasattr(self, "token_filter_combo") or self.token_filter_combo.count() == 0:
+            self._refresh_token_filter_combos()
+        self._updating_filter_combo = True
+        try:
+            target = profile.token_filter_id if profile.token_filter_mode == "single" else "all"
+            index = self.token_filter_combo.findData(target)
+            self.token_filter_combo.setCurrentIndex(index if index >= 0 else 0)
+        finally:
+            self._updating_filter_combo = False
+
+    def _on_token_filter_changed(self, _index: int = 0) -> None:
+        if self._updating_filter_combo or self._closing:
+            return
+        self._update_annotation_status()
+
+    def _update_notifier_settings(self, *_args: Any) -> None:
+        if not hasattr(self, "notifications_check"):
+            return
+        allowed_data = self.notify_filter_combo.currentData() if self.notify_filter_combo.count() else "all"
+        allowed = None if not allowed_data or str(allowed_data) == "all" else {str(allowed_data)}
+        self._notifier.set_enabled(self.notifications_check.isChecked())
+        self._notifier.set_allowed(allowed)
+
+    def _show_notification(self, text: str) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        self.notifications_label.setText(text)
+        self.notifications_label.setVisible(True)
+        if hasattr(self, "detection_history_list"):
+            self.detection_history_list.addItem(f"[{stamp}] {text}")
+            self.detection_history_list.scrollToBottom()
+        QTimer.singleShot(5000, lambda current=text: self._clear_notification(current))
+
+    def _clear_notification(self, text: str) -> None:
+        if self.notifications_label.text() == text and not self._closing:
+            self.notifications_label.setVisible(False)
+
+    def _process_detection_events(self, observations: list[Any], lost: list[Any] | None = None) -> None:
+        if not hasattr(self, "notifications_check"):
+            return
+        self._update_notifier_settings()
+        loc = self.loc
+        for obs in list(observations or []):
+            text = self._notifier.maybe_notify(
+                obs,
+                loc.token_name(str(getattr(obs, "token_type", ""))),
+                notify_template=lambda name, pct: loc.t("notify.token_found", name=name, confidence=pct),
+            )
+            if text:
+                self._show_notification(text)
+
+    def _update_diag_metrics_raw(self, metrics: Any = None) -> None:
+        if not hasattr(self, "cv_diagnostics_label"):
+            return
+        metrics = metrics if metrics is not None else self._current_vision_metrics()
+        data = {}
+        if metrics is not None:
+            if hasattr(metrics, "to_dict"):
+                data = metrics.to_dict()
+            elif isinstance(metrics, dict):
+                data = metrics
+        profile = self._base_profile
+        roi_text = ",".join(f"{v:.2f}" for v in profile.detection_roi)
+        if data:
+            text = self.loc.t(
+                "cv.diagnostics",
+                templates=int(data.get("template_count", 0) or 0),
+                roi=roi_text,
+                capture_fps=float(data.get("capture_fps", 0.0) or 0.0),
+                process_fps=float(data.get("process_fps", 0.0) or 0.0),
+                process_ms=float(data.get("process_ms", 0.0) or 0.0),
+                p95_ms=float(data.get("p95_ms", data.get("process_ms", 0.0)) or 0.0),
+                full_scan_ms=float(data.get("full_scan_ms", 0.0) or 0.0),
+                tracking_ms=float(data.get("tracking_ms", 0.0) or 0.0),
+                missed=int(data.get("missed_frames", 0) or 0),
+            )
+        else:
+            text = self.loc.t("cv.diagnostics_idle", templates=len(self.catalog.token_order), roi=roi_text)
+        self.cv_diagnostics_label.setText(text)
+        self.cv_diagnostics_label.setToolTip(text)
+
+    def _update_overlay_status(self) -> None:
+        if not hasattr(self, "overlay_status_label"):
+            return
+        support = overlay_support()
+        if not support.get("supported", False):
+            text = self.loc.t("overlay.unsupported", platform=support.get("platform", "?"))
+        elif self.overlay_check.isChecked():
+            text = self.loc.t("overlay.enabled")
+        else:
+            text = self.loc.t("overlay.disabled")
+        self.overlay_status_label.setText(text)
+        self.overlay_check.setEnabled(bool(support.get("supported", False)) and self._config_controls_enabled())
+
+    def _overlay_items(self) -> list[OverlayItem]:
+        items: list[OverlayItem] = []
+        loc = self.loc
+        for obs in list(self._display_observations):
+            status = str(getattr(obs, "status", "candidate") or "candidate")
+            items.append(
+                OverlayItem(
+                    bbox=tuple(float(v) for v in obs.bbox),
+                    label=loc.token_name(str(obs.token_type)),
+                    confidence=float(obs.confidence),
+                    track_id=getattr(obs, "track_id", None),
+                    status=status,
+                )
+            )
+        return items
+
+    def _update_overlay_window(self) -> None:
+        overlay = self._overlay_window
+        if overlay is None or not self.overlay_check.isChecked():
+            return
+        frame = self._preview_frame
+        if frame is None or not isinstance(self._preview_observations, list):
+            overlay.hide_overlay()
+            return
+        try:
+            dpr = float(self.devicePixelRatioF() or 1.0)
+        except Exception:
+            dpr = 1.0
+        overlay.set_items(self._overlay_items())
+        overlay.set_geometry_from_frame((int(frame.origin[0]), int(frame.origin[1])), (int(frame.width), int(frame.height)), dpr)
+        if not overlay.isVisible():
+            shown = overlay.show_overlay()
+            if not shown and not self._overlay_warning_logged:
+                self._overlay_warning_logged = True
+                self._append_journal(self.loc.t("overlay.capture_exclusion_failed"), level="warning")
+        self._update_overlay_status()
+
+    def _hide_overlay_window(self) -> None:
+        if self._overlay_window is not None:
+            try:
+                self._overlay_window.hide_overlay()
+            except Exception:
+                pass
+
+    def _on_overlay_toggled(self, checked: bool) -> None:
+        if self._closing:
+            return
+        support = overlay_support()
+        if checked and not support.get("supported", False):
+            self.overlay_check.blockSignals(True)
+            self.overlay_check.setChecked(False)
+            self.overlay_check.blockSignals(False)
+            self._append_journal(self.loc.t("overlay.unsupported", platform=support.get("platform", "?")), level="warning")
+            self._update_overlay_status()
+            return
+        if checked:
+            if self._overlay_window is None:
+                self._overlay_window = OverlayWindow(self)
+                title = self.window_combo.currentText().strip() or None
+                focus_monitor = None
+                if title:
+                    try:
+                        focus_monitor = create_focus_monitor(title)
+                    except Exception:
+                        focus_monitor = None
+                self._overlay_window.set_target(focus_monitor=focus_monitor)
+            self._overlay_warning_logged = False
+            self._update_overlay_window()
+        else:
+            self._hide_overlay_window()
+        self._update_overlay_status()
+
+    # ------------------------------------------------------------------ annotation dataset
+    def _annotation_session_obj(self) -> AnnotationSession:
+        if self._annotation_session is None:
+            self._annotation_session = AnnotationSession(default_diagnostics_dir() / "dataset")
+        return self._annotation_session
+
+    def _status_labels(self) -> dict[str, str]:
+        loc = self.loc
+        return {
+            status: loc.t(f"status.class.{status}")
+            for status in ("candidate", "confirmed", "ambiguous", "lost", "unknown", "target")
+        }
+
+    def _ensure_annotation_frame(self) -> Any:
+        if self._annotation_frame is not None:
+            return self._annotation_frame
+        if self._preview_frame is None:
+            self._append_journal(self.loc.t("annotation.no_frame"), level="warning")
+            return None
+        frame = self._preview_frame
+        session = self._annotation_session_obj()
+        obs = [o for o in self._preview_observations if getattr(o, "status", "") != "lost"]
+        names = {str(getattr(o, "token_type", "")): self.loc.token_name(str(getattr(o, "token_type", ""))) for o in self._display_observations}
+        try:
+            self._annotation_frame = session.add_frame(
+                frame.image,
+                obs,
+                display_names=names,
+                status_labels=self._status_labels(),
+                highlight_bbox=self._selected_bbox(),
+            )
+            session.save()
+        except Exception as exc:
+            self._show_error(self.loc.t("title.error_export"), self.loc.runtime_error_message(exc))
+            return None
+        self._update_annotation_status()
+        return self._annotation_frame
+
+    def _update_annotation_status(self) -> None:
+        if not hasattr(self, "annotation_status_label"):
+            return
+        loc = self.loc
+        session = self._annotation_session
+        if session is None:
+            strategy = loc.t("filter.all_tokens")
+            combo_data = self.token_filter_combo.currentData() if hasattr(self, "token_filter_combo") and self.token_filter_combo.count() else "all"
+            if combo_data and str(combo_data) != "all":
+                strategy = loc.token_name(str(combo_data))
+            text = loc.t("annotation.idle", filter=strategy)
+        else:
+            current = self._annotation_frame
+            path = session.annotation_path
+            if current is not None:
+                text = loc.t(
+                    "annotation.status_current",
+                    file=current.file,
+                    predictions=len(current.predictions),
+                    objects=len(current.objects),
+                    path=str(path),
+                )
+            else:
+                text = loc.t("annotation.status_saved", frames=len(session.frames), path=str(path))
+        self.annotation_status_label.setText(text)
+        self.annotation_status_label.setToolTip(text)
+
+    def _annotation_selected_prediction_index(self) -> int | None:
+        frame = self._annotation_frame
+        if frame is None or self._selected_object_index is None:
+            return None
+        if not 0 <= self._selected_object_index < len(frame.predictions):
+            return None
+        return self._selected_object_index
+
+    def _annotation_save_frame_clicked(self) -> None:
+        self._annotation_frame = None
+        if self._ensure_annotation_frame() is not None:
+            self._append_journal(self.loc.t("annotation.frame_saved", path=str(self._annotation_session.annotation_path)))
+
+    def _annotation_correct_clicked(self) -> None:
+        frame = self._ensure_annotation_frame()
+        index = self._annotation_selected_prediction_index()
+        if frame is None or index is None:
+            self._append_journal(self.loc.t("annotation.select_prediction"), level="warning")
+            return
+        try:
+            self._annotation_session_obj().accept_detection(index, frame=frame)
+            self._annotation_session_obj().save()
+        except Exception as exc:
+            self._show_error(self.loc.t("title.error_settings"), self.loc.runtime_error_message(exc))
+            return
+        self._update_annotation_status()
+        self._append_journal(self.loc.t("annotation.accepted", index=index))
+
+    def _annotation_false_clicked(self) -> None:
+        frame = self._ensure_annotation_frame()
+        index = self._annotation_selected_prediction_index()
+        if frame is None or index is None:
+            self._append_journal(self.loc.t("annotation.select_prediction"), level="warning")
+            return
+        try:
+            self._annotation_session_obj().reject_detection(index, frame=frame)
+            self._annotation_session_obj().save()
+        except Exception as exc:
+            self._show_error(self.loc.t("title.error_settings"), self.loc.runtime_error_message(exc))
+            return
+        self._update_annotation_status()
+        self._append_journal(self.loc.t("annotation.rejected", index=index))
+
+    def _annotation_relabel_clicked(self) -> None:
+        frame = self._ensure_annotation_frame()
+        index = self._annotation_selected_prediction_index()
+        if frame is None or index is None:
+            self._append_journal(self.loc.t("annotation.select_prediction"), level="warning")
+            return
+        names = [self.loc.token_name(tid) for tid in self.catalog.token_order]
+        current_token = self.manual_token_combo.currentData()
+        current_index = self.manual_token_combo.findData(current_token)
+        label, ok = QInputDialog.getItem(
+            self, self.loc.t("dialog.relabel_token"), self.loc.t("label.manual_token"), names, max(0, current_index), False
+        )
+        if not ok or not label:
+            return
+        try:
+            token_id = self.catalog.token_order[names.index(label)]
+        except ValueError:
+            return
+        self._annotation_relabel_selected(token_id)
+
+    def _annotation_relabel_selected(self, token_id: str) -> None:
+        frame = self._ensure_annotation_frame()
+        index = self._annotation_selected_prediction_index()
+        if frame is None or index is None:
+            self._append_journal(self.loc.t("annotation.select_prediction"), level="warning")
+            return
+        try:
+            self._annotation_session_obj().relabel_detection(index, token_id, frame=frame)
+            self._annotation_session_obj().save()
+        except Exception as exc:
+            self._show_error(self.loc.t("title.error_settings"), self.loc.runtime_error_message(exc))
+            return
+        self._update_annotation_status()
+        self._append_journal(self.loc.t("annotation.relabelled", index=index, token=self.loc.token_name(token_id)))
+
+    def _annotation_add_clicked(self) -> None:
+        if self._preview_frame is None:
+            self._append_journal(self.loc.t("annotation.no_frame"), level="warning")
+            return
+        token_id = self.manual_token_combo.currentData() if hasattr(self, "manual_token_combo") else None
+        if not token_id:
+            return
+        self._pending_manual_token = str(token_id)
+        self.preview_label.region_select_enabled = True
+        self._append_journal(self.loc.t("annotation.drag_region", token=self.loc.token_name(self._pending_manual_token)))
+
+    def _on_manual_region_selected(self, x: int, y: int, w: int, h: int) -> None:
+        token_id = self._pending_manual_token or (
+            self.manual_token_combo.currentData() if hasattr(self, "manual_token_combo") else None
+        )
+        if not token_id:
+            return
+        frame = self._ensure_annotation_frame()
+        if frame is None:
+            return
+        try:
+            self._annotation_session_obj().add_manual_object(str(token_id), (x, y, w, h), frame=frame)
+            self._annotation_session_obj().save()
+        except Exception as exc:
+            self._show_error(self.loc.t("title.error_settings"), self.loc.runtime_error_message(exc))
+            return
+        self._pending_manual_token = None
+        self.preview_label.region_select_enabled = False
+        self._update_annotation_status()
+        self._append_journal(
+            self.loc.t(
+                "annotation.manual_added",
+                token=self.loc.token_name(str(token_id)),
+                bbox=f"{x},{y},{w},{h}",
+            )
+        )
+
+    def _annotation_save_json_clicked(self) -> None:
+        session = self._annotation_session_obj()
+        try:
+            path = session.save()
+        except Exception as exc:
+            self._show_error(self.loc.t("title.error_export"), self.loc.runtime_error_message(exc))
+            return
+        self._update_annotation_status()
+        self._append_journal(self.loc.t("annotation.json_saved", path=str(path), frames=len(session.frames)))
+
+    # ------------------------------------------------------------------ preview / object interaction
+    def _selected_bbox(self) -> tuple[int, int, int, int] | None:
+        index = self._selected_object_index
+        if index is None or not (0 <= index < len(self._display_observations)):
+            return None
+        obs = self._display_observations[index]
+        return tuple(int(v) for v in obs.bbox)  # type: ignore[return-value]
+
+    def _update_object_detail(self) -> None:
+        if not hasattr(self, "object_detail_label"):
+            return
+        loc = self.loc
+        index = self._selected_object_index
+        if index is None or not (0 <= index < len(self._display_observations)):
+            text = loc.t("object.detail_idle")
+        else:
+            obs = self._display_observations[index]
+            status = str(getattr(obs, "status", "candidate") or "candidate")
+            name = loc.token_name(str(obs.token_type))
+            runner = getattr(obs, "runner_up", None)
+            runner_text = loc.token_name(str(runner)) if runner else loc.t("value.none")
+            margin = getattr(obs, "margin", None)
+            text = loc.t(
+                "object.detail",
+                name=name,
+                token_id=str(obs.token_type),
+                status=loc.t(f"status.class.{status}"),
+                confidence=float(obs.confidence) * 100.0,
+                track=getattr(obs, "track_id", None) if getattr(obs, "track_id", None) is not None else loc.t("value.none"),
+                scale=float(getattr(obs, "scale", 1.0) or 1.0),
+                bbox=",".join(str(int(v)) for v in obs.bbox),
+                cx=obs.center[0],
+                cy=obs.center[1],
+                runner=runner_text,
+                margin=(f"{float(margin):.3f}" if margin is not None else loc.t("value.none")),
+            )
+        self.object_detail_label.setText(text)
+        self.object_detail_label.setToolTip(text)
+
+    def _on_object_selected(self, row: int) -> None:
+        self._selected_object_index = row if row is not None and row >= 0 else None
+        self._update_object_detail()
+        if self._preview_frame is not None:
+            self._update_preview(self._preview_frame, self._preview_observations, self._preview_proposed, self._preview_lost)
+
+    def _on_preview_frame_clicked(self, frame_x: float, frame_y: float) -> None:
+        best_index = None
+        best_area = None
+        for index, obs in enumerate(self._display_observations):
+            x, y, w, h = obs.bbox
+            if x <= frame_x <= x + w and y <= frame_y <= y + h:
+                area = w * h
+                if best_area is None or area < best_area:
+                    best_area = area
+                    best_index = index
+        if best_index is not None:
+            self.objects_list.setCurrentRow(best_index)
+        else:
+            self.objects_list.setCurrentRow(-1)
+
     # ------------------------------------------------------------------ controller diagnostics
     def _prepare_controller_diagnostics(self) -> tuple[Any, str] | None:
         mode = self._current_mode()
@@ -2203,6 +2905,7 @@ class MainWindow(QMainWindow):
         text = self.loc.vision_metrics_text(self._current_vision_metrics())
         self.diag_metrics_label.setText(text)
         self.diag_metrics_label.setToolTip(text)
+        self._update_diag_metrics_raw(self._current_vision_metrics())
 
     def _current_frame_context(self) -> tuple[Any, list[Any], Any] | None:
         if self._live_session is not None:
@@ -2460,6 +3163,13 @@ class MainWindow(QMainWindow):
             self._stop_diag_recording()
         except Exception:
             logger.exception("error stopping diagnostic recording")
+        self._hide_overlay_window()
+        if self._overlay_window is not None:
+            try:
+                self._overlay_window.close()
+            except Exception:
+                pass
+            self._overlay_window = None
         self._dispose_live()
         self._dispose_bundle()
 

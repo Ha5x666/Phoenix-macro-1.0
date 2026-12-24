@@ -59,14 +59,65 @@ def _normalise_rect(rect: Sequence[float] | None, name: str) -> tuple[float, flo
     return (x, y, w, h)
 
 
+class _TokenTrack:
+    def __init__(self, track_id: int, token_type: str, bbox: tuple[int, int, int, int], confidence: float, scale: float, *, status: str = "candidate", runner_up: str | None = None, runner_up_confidence: float = 0.0, margin: float | None = None) -> None:
+        self.track_id = track_id
+        self.token_type = token_type
+        self.bbox = bbox
+        self.confidence = confidence
+        self.scale = scale
+        self.missed = 0
+        self.status = status
+        self.confirm_count = 1
+        self.pending_type: str | None = None
+        self.pending_count = 0
+        self.runner_up = runner_up
+        self.runner_up_confidence = runner_up_confidence
+        self.margin = margin
+        self.last_frame = 0
+        self.lost_frame: int | None = None
+
+    @property
+    def center(self) -> tuple[float, float]:
+        x, y, w, h = self.bbox
+        return (x + w / 2.0, y + h / 2.0)
+
+    def to_observation(self, observed_at: float, *, status: str | None = None) -> Observation:
+        return Observation(
+            token_type=self.token_type,
+            bbox=self.bbox,
+            confidence=self.confidence,
+            observed_at=float(observed_at),
+            scale=self.scale,
+            track_id=self.track_id,
+            status=status or self.status,
+            runner_up=self.runner_up,
+            runner_up_confidence=float(self.runner_up_confidence or 0.0),
+            margin=self.margin,
+        )
+
+
+def _normalise_rect(rect: Sequence[float] | None, name: str) -> tuple[float, float, float, float]:
+    if rect is None:
+        return (0.0, 0.0, 1.0, 1.0)
+    if len(rect) != 4:
+        raise ValueError(f"{name} must have four normalized values")
+    x, y, w, h = (float(value) for value in rect)
+    if not all(math.isfinite(value) for value in (x, y, w, h)):
+        raise ValueError(f"{name} values must be finite")
+    if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > 1.0001 or y + h > 1.0001:
+        raise ValueError(f"{name} must be a normalized rect within 0..1")
+    return (x, y, w, h)
+
+
 class TemplateTokenDetector:
     """Recognise catalogued token/effect templates on a frame.
 
-    Optional ROI/exclusion regions, multi-frame object tracking and template
-    caching keep the pipeline fast.  Tracking re-matches each known object in a
-    small ROI around its previous bbox and performs a full-frame scan only on
-    the first frame and every ``full_scan_interval`` frames.  Coordinates in
-    observations always stay in full-frame pixels.
+    Supports explicit token filters, ROI/HUD exclusions, cached adaptive
+    matching, cross-class ambiguity detection, multi-frame confirmation and
+    stable tracking.  Observation statuses: candidate, confirmed, ambiguous
+    and lost (lost observations are exposed separately and never selected by
+    AI Gather).  Coordinates always stay in full-frame pixels.
     """
 
     def __init__(
@@ -84,6 +135,10 @@ class TemplateTokenDetector:
         search_margin_px: int = 48,
         track_threshold_margin: float = 0.03,
         max_missed_frames: int = 1,
+        ambiguity_margin: float = 0.03,
+        confirm_frames: int = 2,
+        label_switch_frames: int = 2,
+        lost_ttl_frames: int = 3,
     ) -> None:
         if int(full_scan_interval) < 1:
             raise ValueError("full_scan_interval must be >= 1")
@@ -93,6 +148,8 @@ class TemplateTokenDetector:
             raise ValueError("track_threshold_margin must be within 0..0.5")
         if int(max_missed_frames) < 0:
             raise ValueError("max_missed_frames must be non-negative")
+        if int(confirm_frames) < 1 or int(label_switch_frames) < 1 or int(lost_ttl_frames) < 0:
+            raise ValueError("frame confirmation values are invalid")
         self.confidence_threshold = float(confidence_threshold)
         self.scales = tuple(scales)
         self.roi = _normalise_rect(roi, "roi")
@@ -105,19 +162,29 @@ class TemplateTokenDetector:
         self.search_margin_px = int(search_margin_px)
         self.track_threshold_margin = float(track_threshold_margin)
         self.max_missed_frames = int(max_missed_frames)
+        self.ambiguity_margin = float(ambiguity_margin)
+        self.confirm_frames = int(confirm_frames)
+        self.label_switch_frames = int(label_switch_frames)
+        self.lost_ttl_frames = int(lost_ttl_frames)
+        self.load_errors: list[str] = []
+        self.loaded_token_ids: tuple[str, ...] = tuple(sorted({template.label for template in templates}))
         self._matcher = TemplateMatcher(
             templates,
             scales=self.scales,
             threshold=self.confidence_threshold,
             max_per_template=max_per_template,
             max_detections=max_detections,
+            ambiguity_margin=self.ambiguity_margin,
         )
         self._tracks: list[_TokenTrack] = []
+        self._lost_tracks: list[_TokenTrack] = []
         self._next_track_id = 1
         self._frame_index = 0
         self.full_scans = 0
         self.tracked_matches = 0
         self._last_full_scan_frame = -10**9
+        self.last_full_scan_ms = 0.0
+        self.last_tracking_ms = 0.0
 
     @classmethod
     def from_catalog(
@@ -131,17 +198,34 @@ class TemplateTokenDetector:
         tracking: bool = False,
         full_scan_interval: int = 10,
         max_per_template: int = 2,
+        token_ids: Sequence[str] | None = None,
+        ambiguity_margin: float = 0.03,
+        confirm_frames: int = 2,
+        label_switch_frames: int = 2,
+        lost_ttl_frames: int = 3,
+        load_errors: list[str] | None = None,
     ) -> "TemplateTokenDetector":
         templates: list[ReferenceTemplate] = []
-        for token_id in catalog.token_order:
+        errors: list[str] = list(load_errors or [])
+        selected = list(token_ids) if token_ids is not None else list(catalog.token_order)
+        for token_id in selected:
+            if token_id not in catalog.tokens:
+                errors.append(f"template '{token_id}': unknown token id")
+                continue
             path = catalog.token_path(token_id)
             try:
+                if not path.is_file():
+                    raise TemplateLoadError("file does not exist")
                 templates.append(load_reference_template(path, label=token_id))
-            except TemplateLoadError as exc:
-                logger.warning("skipping template %s: %s", path, exc)
+            except Exception as exc:
+                message = f"template '{token_id}' ({path.name}): {exc}"
+                logger.warning("skipping %s", message)
+                errors.append(message)
         if not templates:
-            raise TemplateLoadError("token catalog contains no loadable templates")
-        return cls(
+            raise TemplateLoadError(
+                "token catalog contains no loadable templates" + (f": {'; '.join(errors)}" if errors else "")
+            )
+        detector = cls(
             templates,
             confidence_threshold=confidence_threshold,
             scales=scales,
@@ -150,7 +234,13 @@ class TemplateTokenDetector:
             tracking=tracking,
             full_scan_interval=full_scan_interval,
             max_per_template=max_per_template,
+            ambiguity_margin=ambiguity_margin,
+            confirm_frames=confirm_frames,
+            label_switch_frames=label_switch_frames,
+            lost_ttl_frames=lost_ttl_frames,
         )
+        detector.load_errors = errors
+        return detector
 
     @property
     def template_count(self) -> int:
@@ -164,8 +254,17 @@ class TemplateTokenDetector:
     def tracks(self) -> tuple[_TokenTrack, ...]:
         return tuple(self._tracks)
 
+    @property
+    def lost_observations(self) -> list[Observation]:
+        return [
+            track.to_observation(0.0, status="lost")
+            for track in self._lost_tracks
+            if track.lost_frame is not None
+        ]
+
     def reset_tracking(self) -> None:
         self._tracks.clear()
+        self._lost_tracks.clear()
         self._frame_index = 0
         self._last_full_scan_frame = -10**9
 
@@ -213,6 +312,12 @@ class TemplateTokenDetector:
             bbox = (match.bbox[0] + x0, match.bbox[1] + y0, match.bbox[2], match.bbox[3])
             if not self._allowed_bbox(bbox, frame_w, frame_h):
                 continue
+            if match.ambiguous:
+                status = "ambiguous"
+            elif self.confirm_frames <= 1 and not self.tracking:
+                status = "confirmed"
+            else:
+                status = "candidate"
             observations.append(
                 Observation(
                     token_type=match.label,
@@ -220,11 +325,72 @@ class TemplateTokenDetector:
                     confidence=match.confidence,
                     observed_at=timestamp,
                     scale=match.scale,
+                    status=status,
+                    runner_up=match.runner_up,
+                    runner_up_confidence=match.runner_up_confidence,
+                    margin=match.margin,
                 )
             )
         return observations
 
-    # ------------------------------------------------------------------ tracking
+    # ------------------------------------------------------------------ tracking / temporal states
+    def _remember_lost(self, track: _TokenTrack) -> None:
+        track.lost_frame = self._frame_index
+        track.status = "lost"
+        self._lost_tracks = [
+            existing
+            for existing in self._lost_tracks
+            if existing.track_id != track.track_id
+            and (existing.lost_frame is None or self._frame_index - existing.lost_frame <= self.lost_ttl_frames)
+        ]
+        if self.lost_ttl_frames > 0:
+            self._lost_tracks.append(track)
+
+    def _apply_observation(self, track: _TokenTrack, obs: Observation, frame_index: int) -> None:
+        track.bbox = obs.bbox
+        track.confidence = obs.confidence
+        track.scale = obs.scale
+        track.missed = 0
+        track.last_frame = frame_index
+        if obs.runner_up is not None:
+            track.runner_up = obs.runner_up
+            track.runner_up_confidence = obs.runner_up_confidence
+            track.margin = obs.margin
+        if obs.status == "ambiguous":
+            track.status = "ambiguous"
+            return
+        if obs.token_type == track.token_type:
+            track.pending_type = None
+            track.pending_count = 0
+            track.confirm_count += 1
+            if track.confirm_count >= self.confirm_frames:
+                track.status = "confirmed"
+            elif track.status != "confirmed":
+                track.status = "candidate"
+            return
+        # Different class at the same spatial track: do not switch the label
+        # immediately; require repeated evidence for the new class.
+        if track.pending_type == obs.token_type:
+            track.pending_count += 1
+        else:
+            track.pending_type = obs.token_type
+            track.pending_count = 1
+        if track.pending_count >= self.label_switch_frames:
+            logger.info(
+                "track %s class switched %s -> %s after %s frames",
+                track.track_id,
+                track.token_type,
+                obs.token_type,
+                track.pending_count,
+            )
+            track.token_type = obs.token_type
+            track.pending_type = None
+            track.pending_count = 0
+            track.confirm_count = 1
+            track.status = "confirmed" if self.confirm_frames <= 1 else "candidate"
+        else:
+            track.status = "ambiguous"
+
     def _assign_tracks(self, observations: list[Observation]) -> list[Observation]:
         existing = self._tracks
         used: set[int] = set()
@@ -232,50 +398,47 @@ class TemplateTokenDetector:
         matched_obs: list[Observation | None] = [None] * len(observations)
         for obs_index, obs in enumerate(observations):
             best_index = -1
-            best_distance = math.inf
+            best_score = math.inf
+            ox, oy = obs.center
             for track_index, track in enumerate(existing):
-                if track_index in used or track.token_type != obs.token_type:
+                if track_index in used:
                     continue
                 tx, ty = track.center
-                ox, oy = obs.center
                 distance = math.hypot(tx - ox, ty - oy)
-                if distance <= 120.0 and distance < best_distance:
-                    best_distance = distance
+                if distance > 120.0:
+                    continue
+                score = distance - (15.0 if track.token_type == obs.token_type else 0.0)
+                if score < best_score:
+                    best_score = score
                     best_index = track_index
             if best_index >= 0:
                 used.add(best_index)
                 track = existing[best_index]
-                track.bbox = obs.bbox
-                track.confidence = obs.confidence
-                track.scale = obs.scale
-                track.missed = 0
+                self._apply_observation(track, obs, self._frame_index)
                 tracks.append(track)
-                matched_obs[obs_index] = Observation(
-                    token_type=obs.token_type,
-                    bbox=obs.bbox,
-                    confidence=obs.confidence,
-                    observed_at=obs.observed_at,
-                    scale=obs.scale,
-                    track_id=track.track_id,
-                )
+                matched_obs[obs_index] = track.to_observation(obs.observed_at)
             else:
+                initial_status = "ambiguous" if obs.status == "ambiguous" else (
+                    "confirmed" if self.confirm_frames <= 1 else "candidate"
+                )
                 track = _TokenTrack(
                     track_id=self._next_track_id,
                     token_type=obs.token_type,
                     bbox=obs.bbox,
                     confidence=obs.confidence,
                     scale=obs.scale,
+                    status=initial_status,
+                    runner_up=obs.runner_up,
+                    runner_up_confidence=obs.runner_up_confidence,
+                    margin=obs.margin,
                 )
+                track.last_frame = self._frame_index
                 self._next_track_id += 1
                 tracks.append(track)
-                matched_obs[obs_index] = Observation(
-                    token_type=obs.token_type,
-                    bbox=obs.bbox,
-                    confidence=obs.confidence,
-                    observed_at=obs.observed_at,
-                    scale=obs.scale,
-                    track_id=track.track_id,
-                )
+                matched_obs[obs_index] = track.to_observation(obs.observed_at)
+        for index, track in enumerate(existing):
+            if index not in used:
+                self._remember_lost(track)
         self._tracks = tracks
         return [obs for obs in matched_obs if obs is not None]
 
@@ -291,6 +454,8 @@ class TemplateTokenDetector:
                 track.missed += 1
                 if track.missed <= self.max_missed_frames:
                     kept.append(track)
+                else:
+                    self._remember_lost(track)
                 continue
             raw = self._matcher.match_tracked(
                 image,
@@ -304,30 +469,38 @@ class TemplateTokenDetector:
                 track.missed += 1
                 if track.missed <= self.max_missed_frames:
                     kept.append(track)
+                else:
+                    self._remember_lost(track)
                 continue
             track.bbox = raw.bbox
             track.confidence = raw.confidence
+            track.scale = raw.scale
             track.missed = 0
+            track.last_frame = self._frame_index
+            if track.status == "candidate":
+                track.confirm_count += 1
+                if track.confirm_count >= self.confirm_frames:
+                    track.status = "confirmed"
             kept.append(track)
             self.tracked_matches += 1
-            observations.append(
-                Observation(
-                    token_type=track.token_type,
-                    bbox=raw.bbox,
-                    confidence=raw.confidence,
-                    observed_at=timestamp,
-                    scale=raw.scale,
-                    track_id=track.track_id,
-                )
-            )
+            observations.append(track.to_observation(timestamp))
         self._tracks = kept
         return observations
 
     # ------------------------------------------------------------------ public API
     def detect(self, frame: Frame) -> list[Observation]:
         self._frame_index += 1
+        self._lost_tracks = [
+            track
+            for track in self._lost_tracks
+            if track.lost_frame is not None and self._frame_index - track.lost_frame <= self.lost_ttl_frames
+        ]
+        started = time.perf_counter()
         if not self.tracking:
-            return self._full_scan(frame)
+            observations = self._full_scan(frame)
+            self.last_full_scan_ms = (time.perf_counter() - started) * 1000.0
+            self.last_tracking_ms = 0.0
+            return observations
         due_scan = (
             not self._tracks
             or self._frame_index == 1
@@ -336,9 +509,44 @@ class TemplateTokenDetector:
         if due_scan:
             self._last_full_scan_frame = self._frame_index
             self.full_scans += 1
-            observations = self._full_scan(frame)
-            return self._assign_tracks(observations)
-        return self._track_frame(frame)
+            observations = self._assign_tracks(self._full_scan(frame))
+            self.last_full_scan_ms = (time.perf_counter() - started) * 1000.0
+            self.last_tracking_ms = 0.0
+            return observations
+        observations = self._track_frame(frame)
+        self.last_tracking_ms = (time.perf_counter() - started) * 1000.0
+        self.last_full_scan_ms = 0.0
+        return observations
+
+
+class EmptyTokenDetector:
+    """Detector used when the selected token filter leaves no templates."""
+
+    def __init__(self, *, confidence_threshold: float = 0.90, load_errors: Sequence[str] | None = None, loaded_token_ids: Sequence[str] = ()) -> None:
+        self.confidence_threshold = float(confidence_threshold)
+        self.load_errors = list(load_errors or [])
+        self.loaded_token_ids = tuple(loaded_token_ids)
+        self.tracks: tuple[Any, ...] = ()
+        self._frame_index = 0
+
+    @property
+    def template_count(self) -> int:
+        return 0
+
+    @property
+    def threshold(self) -> float:
+        return self.confidence_threshold
+
+    @property
+    def lost_observations(self) -> list[Observation]:
+        return []
+
+    def reset_tracking(self) -> None:
+        self._frame_index = 0
+
+    def detect(self, frame: Frame) -> list[Observation]:
+        self._frame_index += 1
+        return []
 
 
 class TemplateLandmarkDetector:
@@ -394,23 +602,59 @@ class TemplateLandmarkDetector:
         ]
 
 
-def build_token_detector(catalog: Catalog, profile: Profile) -> TemplateTokenDetector:
+def selected_token_ids(catalog: Catalog, profile: Profile) -> list[str]:
+    """Resolve the profile token filter: all enabled tokens or one diagnostic token."""
+    mode = getattr(profile, "token_filter_mode", "all")
+    filter_id = getattr(profile, "token_filter_id", None)
+    enabled = [setting.token_type for setting in profile.tokens if setting.enabled and setting.token_type in catalog.tokens]
+    if mode == "single":
+        if filter_id and filter_id in catalog.tokens:
+            # Single-token diagnostics deliberately allow inspecting that token
+            # even if it is disabled in the priority table.
+            return [filter_id]
+        return []
+    return enabled
+
+
+def build_token_detector(catalog: Catalog, profile: Profile) -> Any:
     """Factory used by the runtime to honour detection settings in a profile."""
-    return TemplateTokenDetector.from_catalog(
-        catalog,
-        confidence_threshold=profile.confidence_threshold,
-        scales=tuple(profile.detection_scales),
-        roi=getattr(profile, "detection_roi", None),
-        exclude_regions=getattr(profile, "exclude_regions", None),
-        tracking=bool(getattr(profile, "tracking_enabled", False)),
-        full_scan_interval=int(getattr(profile, "full_scan_interval", 8)),
-    )
+    token_ids = selected_token_ids(catalog, profile)
+    if not token_ids:
+        return EmptyTokenDetector(
+            confidence_threshold=profile.confidence_threshold,
+            load_errors=[f"token filter '{getattr(profile, 'token_filter_mode', 'all')}' selected no loadable tokens"],
+            loaded_token_ids=(),
+        )
+    try:
+        return TemplateTokenDetector.from_catalog(
+            catalog,
+            confidence_threshold=profile.confidence_threshold,
+            scales=tuple(profile.detection_scales),
+            roi=getattr(profile, "detection_roi", None),
+            exclude_regions=getattr(profile, "exclude_regions", None),
+            tracking=bool(getattr(profile, "tracking_enabled", True)),
+            full_scan_interval=int(getattr(profile, "full_scan_interval", 10)),
+            token_ids=token_ids,
+            ambiguity_margin=float(getattr(profile, "ambiguity_margin", 0.03)),
+            confirm_frames=int(getattr(profile, "confirm_frames", 2)),
+            label_switch_frames=int(getattr(profile, "label_switch_frames", 2)),
+            lost_ttl_frames=int(getattr(profile, "lost_ttl_frames", 3)),
+        )
+    except TemplateLoadError as exc:
+        logger.warning("token detector has no usable templates: %s", exc)
+        return EmptyTokenDetector(
+            confidence_threshold=profile.confidence_threshold,
+            load_errors=[str(exc)],
+            loaded_token_ids=(),
+        )
 
 
 __all__ = [
+    "EmptyTokenDetector",
     "LandmarkDetectorProtocol",
     "TemplateLandmarkDetector",
     "TemplateTokenDetector",
     "TokenDetector",
     "build_token_detector",
+    "selected_token_ids",
 ]

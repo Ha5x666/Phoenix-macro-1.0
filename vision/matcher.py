@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -213,6 +214,8 @@ class TemplateMatcher:
         target_coarse_px: int = 20,
         min_coarse_factor: float = 0.05,
         max_coarse_factor: float = 0.5,
+        ambiguity_margin: float = 0.03,
+        competitor_iou: float = 0.25,
     ) -> None:
         if not templates:
             raise TemplateLoadError("at least one template is required")
@@ -220,6 +223,12 @@ class TemplateMatcher:
             raise ValueError("scales must not be empty")
         if not 0.0 < threshold <= 1.0:
             raise ValueError("threshold must be within (0, 1]")
+        if not 0.0 <= float(ambiguity_margin) <= 0.5:
+            raise ValueError("ambiguity_margin must be within 0..0.5")
+        if not 0.0 <= float(competitor_iou) <= 1.0:
+            raise ValueError("competitor_iou must be within 0..1")
+        self.ambiguity_margin = float(ambiguity_margin)
+        self.competitor_iou = float(competitor_iou)
         if not 0.0 < coarse_factor <= 1.0:
             raise ValueError("coarse_factor must be within (0, 1]")
         if coarse_threshold_margin < 0:
@@ -460,6 +469,47 @@ class TemplateMatcher:
                 refined = self._refine_candidate(template, image, full_gray, coarse_x, coarse_y)
                 if refined is not None:
                     raw.append(refined)
+
+        # Cross-class competition for the same image region: a high SQDIFF
+        # score alone is not trusted when a different template fits almost as
+        # well.  Mark such matches ambiguous instead of showing a guessed name.
+        if raw and self.ambiguity_margin > 0.0:
+            evaluated: list[RawMatch] = []
+            for candidate in raw:
+                cx, cy, cw, ch = candidate.bbox
+                ccx, ccy = cx + cw / 2.0, cy + ch / 2.0
+                best_other: RawMatch | None = None
+                for other in raw:
+                    if other is candidate or other.label == candidate.label:
+                        continue
+                    ox, oy, ow, oh = other.bbox
+                    ocx, ocy = ox + ow / 2.0, oy + oh / 2.0
+                    iou = _bbox_iou(candidate.bbox, other.bbox)
+                    close = math.hypot(ccx - ocx, ccy - ocy) <= 0.35 * max(cw, ch, ow, oh)
+                    if iou >= self.competitor_iou or close:
+                        if best_other is None or other.confidence > best_other.confidence:
+                            best_other = other
+                if best_other is not None:
+                    margin = candidate.confidence - best_other.confidence
+                    if margin + 1e-9 < self.ambiguity_margin:
+                        candidate = replace(
+                            candidate,
+                            runner_up=best_other.label,
+                            runner_up_confidence=best_other.confidence,
+                            margin=margin,
+                            ambiguous=True,
+                            status="ambiguous",
+                        )
+                    else:
+                        candidate = replace(
+                            candidate,
+                            runner_up=best_other.label,
+                            runner_up_confidence=best_other.confidence,
+                            margin=margin,
+                            status="candidate",
+                        )
+                evaluated.append(candidate)
+            raw = evaluated
 
         raw.sort(key=lambda item: item.confidence, reverse=True)
         kept: list[RawMatch] = []

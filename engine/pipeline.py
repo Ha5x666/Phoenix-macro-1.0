@@ -220,6 +220,9 @@ class LatestFramePipeline:
                 self._processed_index += 1
                 frame_index = self._processed_index
                 skipped = self._skipped
+            from collections import Counter
+
+            detector_roi = tuple(getattr(self.detector, "roi", (0.0, 0.0, 1.0, 1.0)))
             metrics = self.metrics.record(
                 capture_s=capture_ms / 1000.0,
                 process_s=process_ms / 1000.0,
@@ -227,6 +230,10 @@ class LatestFramePipeline:
                 detected_count=len(observations),
                 now=processed_at,
                 interval_s=self.capture_interval_s if self.capture_interval_s > 0 else None,
+                full_scan_ms=float(getattr(self.detector, "last_full_scan_ms", 0.0) or 0.0),
+                tracking_ms=float(getattr(self.detector, "last_tracking_ms", 0.0) or 0.0),
+                roi_used=detector_roi != (0.0, 0.0, 1.0, 1.0),
+                class_counts=Counter(obs.token_type for obs in observations),
             )
             snapshot = PipelineSnapshot(
                 frame=frame,

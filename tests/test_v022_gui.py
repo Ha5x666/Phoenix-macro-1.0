@@ -30,6 +30,8 @@ def test_gui_real_readiness_label_blocks_and_becomes_ready(qapp, catalog, tmp_pa
     try:
         window.mode_combo.setCurrentIndex(window.mode_combo.findData("real"))
         qapp.processEvents()
+        window.tabs.setCurrentWidget(window.farm_tab)
+        qapp.processEvents()
         assert window.real_readiness_label.isVisibleTo(window)
         assert window.real_check_button.isVisibleTo(window)
         text = window.real_readiness_label.text()

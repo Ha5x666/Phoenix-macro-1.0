@@ -42,6 +42,7 @@ class LiveVisionSnapshot:
     resolution: tuple[int, int] | None = None
     template_count: int = 0
     threshold: float = 0.0
+    lost_observations: tuple[Observation, ...] = ()
 
 
 class LiveVisionSession:
@@ -178,6 +179,9 @@ class LiveVisionSession:
             threshold=self.profile.confidence_threshold,
             template_count=int(template_count if template_count is not None else 0),
         )
+        from collections import Counter
+
+        detector_roi = tuple(getattr(self.detector, "roi", (0.0, 0.0, 1.0, 1.0)))
         metrics = self.metrics.record(
             capture_s=capture_s,
             process_s=process_s,
@@ -185,6 +189,10 @@ class LiveVisionSession:
             detected_count=len(observations),
             now=now,
             interval_s=self.frame_interval_s,
+            full_scan_ms=float(getattr(self.detector, "last_full_scan_ms", 0.0) or 0.0),
+            tracking_ms=float(getattr(self.detector, "last_tracking_ms", 0.0) or 0.0),
+            roi_used=detector_roi != (0.0, 0.0, 1.0, 1.0),
+            class_counts=Counter(obs.token_type for obs in observations),
         )
         self.last_metrics = metrics
 
@@ -198,6 +206,7 @@ class LiveVisionSession:
             proposed=selection.target,
             frame_index=self._frame_index,
             capture_ok=True,
+            lost_observations=tuple(getattr(self.detector, "lost_observations", ()) or ()),
             capture_fps=metrics.capture_fps,
             process_fps=metrics.process_fps,
             process_ms=metrics.process_ms,
@@ -260,6 +269,7 @@ class LiveVisionSession:
             proposed=selection.target,
             frame_index=snapshot.frame_index,
             capture_ok=True,
+            lost_observations=tuple(getattr(self.detector, "lost_observations", ()) or ()),
             capture_fps=float(getattr(metrics, "capture_fps", 0.0) or 0.0),
             process_fps=float(getattr(metrics, "process_fps", 0.0) or 0.0),
             process_ms=float(getattr(metrics, "process_ms", 0.0) or 0.0),

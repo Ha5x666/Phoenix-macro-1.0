@@ -399,6 +399,12 @@ class Profile:
     exclude_regions: list[tuple[float, float, float, float]] = field(default_factory=list)
     tracking_enabled: bool = True
     full_scan_interval: int = 10
+    ambiguity_margin: float = 0.03
+    confirm_frames: int = 2
+    label_switch_frames: int = 2
+    lost_ttl_frames: int = 3
+    token_filter_mode: str = "all"
+    token_filter_id: str | None = None
     movement: MovementSettings = field(default_factory=MovementSettings)
 
     def token_map(self) -> dict[str, TokenSetting]:
@@ -419,6 +425,14 @@ class Profile:
                 "exclude_regions": [list(region) for region in self.exclude_regions],
                 "tracking": self.tracking_enabled,
                 "full_scan_interval": self.full_scan_interval,
+                "ambiguity_margin": self.ambiguity_margin,
+                "confirm_frames": self.confirm_frames,
+                "label_switch_frames": self.label_switch_frames,
+                "lost_ttl_frames": self.lost_ttl_frames,
+                "token_filter": {
+                    "mode": self.token_filter_mode,
+                    "token_id": self.token_filter_id,
+                },
             },
             "targeting": {
                 "switch_margin": self.switch_margin,
@@ -534,6 +548,24 @@ class Profile:
             full_scan_interval=_require_int(
                 detection.get("full_scan_interval", 10), "detection.full_scan_interval", minimum=1, maximum=120
             ),
+            ambiguity_margin=_require_number(
+                detection.get("ambiguity_margin", 0.03), "detection.ambiguity_margin", minimum=0.0, maximum=0.5
+            ),
+            confirm_frames=_require_int(
+                detection.get("confirm_frames", 2), "detection.confirm_frames", minimum=1, maximum=30
+            ),
+            label_switch_frames=_require_int(
+                detection.get("label_switch_frames", 2), "detection.label_switch_frames", minimum=1, maximum=30
+            ),
+            lost_ttl_frames=_require_int(
+                detection.get("lost_ttl_frames", 3), "detection.lost_ttl_frames", minimum=0, maximum=60
+            ),
+            token_filter_mode=str(
+                _require_mapping(detection.get("token_filter", {}), "detection.token_filter").get("mode", "all")
+            ),
+            token_filter_id=(
+                _require_mapping(detection.get("token_filter", {}), "detection.token_filter").get("token_id")
+            ),
             movement=MovementSettings.from_dict(data.get("movement")),
         )
 
@@ -590,6 +622,12 @@ def normalize_profile(profile: Profile, catalog: Any) -> Profile:
         exclude_regions=[tuple(region) for region in profile.exclude_regions],
         tracking_enabled=bool(profile.tracking_enabled),
         full_scan_interval=int(profile.full_scan_interval),
+        ambiguity_margin=profile.ambiguity_margin,
+        confirm_frames=profile.confirm_frames,
+        label_switch_frames=profile.label_switch_frames,
+        lost_ttl_frames=profile.lost_ttl_frames,
+        token_filter_mode=profile.token_filter_mode,
+        token_filter_id=profile.token_filter_id,
         movement=profile.movement,
     )
 
@@ -640,6 +678,21 @@ def validate_profile(profile: Profile, catalog: Any | None = None) -> Profile:
     ]
     _require_bool(profile.tracking_enabled, "tracking_enabled")
     _require_int(profile.full_scan_interval, "full_scan_interval", minimum=1, maximum=120)
+    _require_number(profile.ambiguity_margin, "ambiguity_margin", minimum=0.0, maximum=0.5)
+    _require_int(profile.confirm_frames, "confirm_frames", minimum=1, maximum=30)
+    _require_int(profile.label_switch_frames, "label_switch_frames", minimum=1, maximum=30)
+    _require_int(profile.lost_ttl_frames, "lost_ttl_frames", minimum=0, maximum=60)
+    if profile.token_filter_mode not in ("all", "single"):
+        raise ConfigError("token_filter_mode must be 'all' or 'single'")
+    if profile.token_filter_id is not None and (
+        not isinstance(profile.token_filter_id, str) or not profile.token_filter_id.strip()
+    ):
+        raise ConfigError("token_filter_id must be a non-empty string or null")
+    if profile.token_filter_mode == "single":
+        if not profile.token_filter_id:
+            raise ConfigError("token_filter_id is required when token_filter_mode is 'single'")
+        if catalog is not None and profile.token_filter_id not in catalog.tokens:
+            raise ConfigError(f"unknown token_filter_id '{profile.token_filter_id}'")
     if not isinstance(profile.movement, MovementSettings):
         raise ConfigError("movement must be a MovementSettings instance")
     MovementSettings.from_dict(profile.movement.to_dict())

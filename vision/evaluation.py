@@ -61,6 +61,7 @@ class EvaluationReport:
     iou_threshold: float = 0.5
     per_class: dict[str, dict[str, float]] = field(default_factory=dict)
     processing: dict[str, float] = field(default_factory=dict)
+    confusion_matrix: dict[str, dict[str, int]] = field(default_factory=dict)
     ground_truth_total: int = 0
     prediction_total: int = 0
 
@@ -118,6 +119,9 @@ class EvaluationReport:
                 for name, values in sorted(self.per_class.items())
             },
             "processing": dict(self.processing),
+            "confusion_matrix": {
+                gt: dict(sorted(row.items())) for gt, row in sorted(self.confusion_matrix.items())
+            },
             "images": list(self.images),
         }
 
@@ -238,6 +242,35 @@ def _match_frame(
     return tp, fp, fn, pairs, missed
 
 
+def _confusion_for_frame(
+    ground_truth: Sequence[GroundTruthObject],
+    predictions: Sequence[Observation],
+    iou_threshold: float,
+) -> dict[str, dict[str, int]]:
+    """Confusion matrix by best overlapping box regardless of predicted class."""
+    remaining = set(range(len(predictions)))
+    matrix: dict[str, dict[str, int]] = {}
+    for gt in ground_truth:
+        best_index = -1
+        best_iou = 0.0
+        for index in remaining:
+            iou = _bbox_iou(gt.bbox, predictions[index].bbox)
+            if iou > best_iou:
+                best_iou = iou
+                best_index = index
+        key = "<missed>"
+        if best_index >= 0 and best_iou + 1e-12 >= iou_threshold:
+            key = predictions[best_index].token_type
+            remaining.discard(best_index)
+        row = matrix.setdefault(gt.token_type, {})
+        row[key] = row.get(key, 0) + 1
+    for index in remaining:
+        row = matrix.setdefault("<false_positive>", {})
+        key = predictions[index].token_type
+        row[key] = row.get(key, 0) + 1
+    return matrix
+
+
 def evaluate_detector(
     detector: Any,
     images: Sequence[EvaluationImage],
@@ -289,6 +322,11 @@ def evaluate_detector(
         report.ground_truth_total += len(item.objects)
         report.prediction_total += len(predictions)
         unmatched_predictions = _unmatched_prediction_dicts(item.objects, predictions, float(iou_threshold))
+        frame_confusion = _confusion_for_frame(item.objects, predictions, float(iou_threshold))
+        for gt_label, row in frame_confusion.items():
+            target_row = report.confusion_matrix.setdefault(gt_label, {})
+            for pred_label, count in row.items():
+                target_row[pred_label] = target_row.get(pred_label, 0) + int(count)
         for gt in item.objects:
             bucket(gt.token_type)["ground_truth"] += 1
         for pair in pairs:

@@ -33,6 +33,13 @@ chmod +x start.sh start.command
 
 Нужен Python 3.12+. Полная поддержка macOS/Linux пока не гарантируется (см. `docs/PLATFORMS.md`).
 
+## CV-02 — распознавание и визуальная разметка
+
+- Вкладки: «Обзор», «Компьютерное зрение», «Управление», «Автофарм», «Диагностика».
+- «Компьютерное зрение»: фильтр токенов («Все токены (включённые)» или один токен для диагностики), порог OpenCV, ROI и исключения HUD, большой предпросмотр с рамками/названиями/уверенностью/Track ID/статусом, выбор объекта списком или кликом по рамке, Overlay поверх игры (Windows; при невозможности исключить из захвата используется встроенный предпросмотр), уведомления без повторов по Track ID, разметка кадров и сохранение JSON-датасета.
+- Разметка: «Сохранить кадр в датасет», «Отметить верно», «Отметить ложное», «Исправить название», «Добавить пропущенный токен» (выделить область в предпросмотре), «Сохранить разметку JSON» → `logs/diagnostics/dataset/`. Оценка: `python -m engine.cli evaluate-vision --dataset <annotations.json> --output report.json` (precision/recall/F1 по классам и confusion matrix).
+- Профилирование: `python tools/benchmark_vision.py --roi` (синтетика, не реальный Roblox).
+
 ## v0.2.3 — реальное перемещение и калибровка
 
 - В Real-режиме маршрут без визуального ориентира не запускается (`route_unverified`): завершение последовательности клавиш больше не считается прибытием.
@@ -49,7 +56,7 @@ chmod +x start.sh start.command
 ## Полезные команды
 
 ```powershell
-python -m pytest -q          # 239 тестов
+python -m pytest -q          # 251 тест
 python -m engine.cli catalog # список полей и шаблонов
 python -m engine.cli probe --window-title "Roblox" --duration 15 --snapshot logs\probe.png
 python -m engine.cli probe --window-title "Roblox" --duration 15 --record-dir logs\diag_session --save-frames

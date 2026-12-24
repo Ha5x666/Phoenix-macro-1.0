@@ -26,6 +26,12 @@ from config.models import (
     validate_profile,
 )
 from controller.base import Controller, ControllerError
+from gather.mechanic import (
+    CollectionMechanic,
+    CollectActionResult,
+    PointerClickMechanic,
+    mechanic_from_name,
+)
 from gather.priorities import (
     Candidate,
     TargetSelector,
@@ -45,6 +51,7 @@ from navigation import (
 from telemetry.journal import EventJournal
 from telemetry.stats import SessionStats
 from vision.detectors import LandmarkDetectorProtocol, TokenDetector
+from vision.metrics import VisionMetricsSnapshot, VisionMetricsTracker
 from vision.models import Observation, VisionError
 
 from .events import EngineEvent, EventKind, EventSink
@@ -101,11 +108,15 @@ class Engine:
         tolerance_px: float = 12.0,
         match_radius_px: float = 64.0,
         focus_grace_s: float = 0.0,
+        tick_interval_s: float | None = None,
+        perf_clock: Callable[[], float] = time.perf_counter,
     ) -> None:
         if detector is None and detector_factory is None:
             raise ValueError("Engine requires either detector or detector_factory")
         if focus_grace_s < 0:
             raise ValueError("focus_grace_s must not be negative")
+        if tick_interval_s is not None and tick_interval_s <= 0:
+            raise ValueError("tick_interval_s must be positive or None")
         self.catalog = catalog
         self.capture = capture
         self.controller = controller
@@ -121,6 +132,8 @@ class Engine:
         self._tolerance_px = float(tolerance_px)
         self._match_radius_px = float(match_radius_px)
         self._focus_grace_s = float(focus_grace_s)
+        self._tick_interval_s = float(tick_interval_s) if tick_interval_s is not None else None
+        self._perf_clock = perf_clock
         self._focus_grace_until = 0.0
         self._focus_ever_acquired = False
         self._focus_wait_reported = False
@@ -130,6 +143,11 @@ class Engine:
         self._state_machine = StateMachine()
         self.default_profile = validate_profile(
             normalize_profile(default_profile or catalog.default_profile(), catalog), catalog
+        )
+        self.vision_metrics = VisionMetricsTracker(
+            threshold=self.default_profile.confidence_threshold,
+            template_count=len(catalog.token_order),
+            clock=clock,
         )
 
         # Session state (reset on each start)
@@ -148,7 +166,9 @@ class Engine:
         self._paused_at: float | None = None
         self._phase_started_at: float | None = None
         self._before_frame: Frame | None = None
-        self._before_target: Observation | None = None
+        self._before_target: Candidate | None = None
+        self._mechanic: CollectionMechanic = PointerClickMechanic()
+        self._last_collect_action: CollectActionResult | None = None
         self._active_failure: _FailureRecord | None = None
         self._failure_records: list[_FailureRecord] = []
 
@@ -206,6 +226,7 @@ class Engine:
             data=dict(data or {}),
             timestamp=timestamp,
             state=self._state_machine.state.value,
+            wall_time=time.time(),
         )
         if self.journal is not None:
             try:
@@ -286,6 +307,15 @@ class Engine:
             now = float(self.clock())
             self.stats.reset()
             self._active_profile = normalized
+            try:
+                self._mechanic = mechanic_from_name(normalized.collection_mechanic)
+            except ValueError as exc:
+                return self._fail_start("invalid_profile", str(exc), now)
+            self.vision_metrics.configure(
+                threshold=normalized.confidence_threshold,
+                template_count=len(self.catalog.token_order),
+            )
+            self.vision_metrics.reset()
 
             field = self.catalog.field(normalized.field_id)
             try:
@@ -364,6 +394,7 @@ class Engine:
         self._phase_started_at = None
         self._before_frame = None
         self._before_target = None
+        self._last_collect_action = None
         self._active_failure = None
         self._failure_records.clear()
 
@@ -627,6 +658,7 @@ class Engine:
                 if state == SessionState.PAUSED:
                     return
 
+                capture_started = self._perf_clock()
                 try:
                     available = bool(self.capture.is_available())
                 except Exception as exc:
@@ -636,10 +668,12 @@ class Engine:
                 frame = self.capture.grab()
                 if not isinstance(frame, Frame):
                     raise CaptureUnavailableError("capture returned an invalid frame")
+                capture_s = self._perf_clock() - capture_started
                 frame.timestamp = now
                 self._last_frame = frame
                 self.stats.increment("frames_processed")
 
+                vision_started = self._perf_clock()
                 landmarks: set[str] = set()
                 if state == SessionState.NAVIGATING:
                     landmarks = self._detect_landmarks(frame)
@@ -650,6 +684,15 @@ class Engine:
                     # Keep the last detections for a stable GUI preview while
                     # the collection action delay is being awaited.
                     observations = self._last_observations
+                process_s = self._perf_clock() - vision_started
+                self.vision_metrics.record(
+                    capture_s=capture_s,
+                    process_s=process_s,
+                    resolution=(frame.width, frame.height),
+                    detected_count=len(observations),
+                    now=now,
+                    interval_s=self._tick_interval_s,
+                )
                 self._last_observations = observations
 
                 if state == SessionState.NAVIGATING:
@@ -929,7 +972,9 @@ class Engine:
         record.attempts += 1
         self._active_failure = record
         self._before_frame = frame
-        self._before_target = target.observation
+        # Preserve the full Candidate (priority/cost) so later confirmed /
+        # unconfirmed events never lose the priority of the selected target.
+        self._before_target = target
         self._phase_started_at = now
         self.stats.increment("collect_attempts")
         self._transition(SessionState.COLLECTING, "target_reached", now)
@@ -940,12 +985,14 @@ class Engine:
                 "target": target.to_dict(),
                 "attempt": record.attempts,
                 "max_attempts": self._active_profile.max_collect_attempts,
+                "mechanic": self._mechanic.name,
             },
             now=now,
         )
-        # The actual interaction mechanic is configurable at controller level.
-        # This MVP uses an illustrative mouse click at the approached target.
-        self.controller.click("left")
+        # The interaction mechanic is explicit and configurable; it is never
+        # treated as proof of a successful collection by itself.
+        action = self._mechanic.perform(self.controller, target)
+        self._last_collect_action = action
 
     def _tick_collecting(self, now: float) -> None:
         if self._phase_started_at is None:
@@ -962,7 +1009,9 @@ class Engine:
         before_target = self._before_target
         if verifier is None or before_frame is None or before_target is None:
             raise InvalidTransitionError("VERIFYING without before/after context")
-        result = verifier.verify(before_frame.image, frame.image, before_target, observations)
+        result = verifier.verify(
+            before_frame.image, frame.image, before_target.observation, observations
+        )
         record = self._active_failure
         attempts = record.attempts if record is not None else 0
         suppressed = bool(
@@ -983,6 +1032,9 @@ class Engine:
                     "target": before_target.to_dict(),
                     "attempt": attempts,
                     "verification": result.to_dict(),
+                    "mechanic": self._last_collect_action.to_dict()
+                    if self._last_collect_action is not None
+                    else None,
                     "suppressed": False,
                 },
                 now=now,
@@ -990,6 +1042,7 @@ class Engine:
             self._before_frame = None
             self._before_target = None
             self._active_failure = None
+            self._last_collect_action = None
             self._phase_started_at = None
             self._target = None
             self._transition(SessionState.FARMING, "collect_confirmed", now)
@@ -1006,6 +1059,9 @@ class Engine:
                 "attempt": attempts,
                 "max_attempts": self._active_profile.max_collect_attempts,
                 "verification": result.to_dict(),
+                "mechanic": self._last_collect_action.to_dict()
+                if self._last_collect_action is not None
+                else None,
                 "suppressed": suppressed,
             },
             now=now,
@@ -1013,6 +1069,7 @@ class Engine:
         self._before_frame = None
         self._before_target = None
         self._active_failure = None
+        self._last_collect_action = None
         self._phase_started_at = None
         self._target = None
         self._transition(SessionState.FARMING, "collect_unconfirmed", now)

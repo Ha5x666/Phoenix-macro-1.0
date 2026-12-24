@@ -9,11 +9,19 @@ import time
 from pathlib import Path
 from typing import Sequence
 
+from capture.errors import FocusMonitorError
+from capture.focus import create_focus_monitor
 from config import paths
 from config.catalog import Catalog
 from config.models import ConfigError, Profile, normalize_profile, validate_profile
 from config.profile_store import ProfileStore
+from controller.base import ControllerError
+from controller.diagnostics import DIAGNOSTIC_ACTIONS, ControllerDiagnostics
+from controller.simulated import SimulatedController
+from navigation.calibration import build_calibration_report, format_calibration_report
 from telemetry.logging_setup import configure_logging
+from vision.detectors import build_token_detector
+from vision.evaluation import evaluate_annotation_file
 
 from .events import EngineEvent, EventKind
 from .probe import run_probe
@@ -301,6 +309,9 @@ def cmd_probe(args: argparse.Namespace) -> int:
             frame_interval_s=args.interval_ms / 1000.0,
             snapshot_path=args.snapshot,
             startup_grace_s=args.startup_grace_ms / 1000.0,
+            record_dir=getattr(args, "record_dir", None),
+            save_source_frames=bool(getattr(args, "save_frames", False)),
+            save_annotated_frames=bool(getattr(args, "save_annotated", False)),
         )
     except Exception as exc:
         print(f"probe error: {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -312,6 +323,8 @@ def cmd_probe(args: argparse.Namespace) -> int:
         "unique_tokens": result.unique_tokens,
         "focus_lost": result.focus_lost,
         "snapshot_path": result.snapshot_path,
+        "diagnostics_dir": result.diagnostics_dir,
+        "missed_frames": result.missed_frames,
         "error": result.error,
         "elapsed_s": round(result.elapsed_s, 2),
     }
@@ -323,6 +336,157 @@ def cmd_probe(args: argparse.Namespace) -> int:
         print(f"Probe error: {result.error}", file=sys.stderr)
         return 2
     return 0
+
+
+def cmd_controller_diagnostic(args: argparse.Namespace) -> int:
+    """Run independent movement/camera diagnostic commands (simulate or allowed real)."""
+    action = str(args.action)
+    if action not in DIAGNOSTIC_ACTIONS:
+        print(f"error: unsupported action {action!r}", file=sys.stderr)
+        return 2
+    sequence: list[str] | None = None
+    if action == "sequence":
+        sequence = [part.strip() for part in str(args.sequence or "").split(",") if part.strip()]
+        if not sequence:
+            print("error: --sequence must contain at least one action", file=sys.stderr)
+            return 2
+        for item in sequence:
+            if item not in DIAGNOSTIC_ACTIONS or item == "sequence":
+                print(f"error: unsupported sequence action {item!r}", file=sys.stderr)
+                return 2
+
+    mode = str(getattr(args, "mode", "simulate"))
+    controller = None
+    focus_monitor = None
+    if mode == "real":
+        if not bool(getattr(args, "allow_real_input", False)):
+            print(
+                "error: real diagnostic mode is disabled by default; confirm that automation is "
+                "permitted and pass --allow-real-input together with --window-title",
+                file=sys.stderr,
+            )
+            return 2
+        window_title = (getattr(args, "window_title", None) or "").strip()
+        if not window_title:
+            print("error: real diagnostic mode requires --window-title", file=sys.stderr)
+            return 2
+        try:
+            focus_monitor = create_focus_monitor(window_title)
+        except FocusMonitorError as exc:
+            print(f"error: focus monitoring unavailable: {exc}", file=sys.stderr)
+            return 2
+        try:
+            if not focus_monitor.has_focus():
+                print(
+                    "error: game window is not focused; switch to the allowed game window before diagnostics",
+                    file=sys.stderr,
+                )
+                return 2
+        except Exception as exc:
+            print(f"error: focus check failed: {exc}", file=sys.stderr)
+            return 2
+        try:
+            from controller.pynput_controller import PynputController
+
+            controller = PynputController()
+        except ControllerError as exc:
+            print(f"error: cannot initialise real controller: {exc}", file=sys.stderr)
+            return 2
+    else:
+        controller = SimulatedController(initial_cursor=(320.0, 180.0))
+
+    diagnostics = ControllerDiagnostics(controller, hold_ms=int(getattr(args, "hold_ms", 300)))
+    exit_code = 0
+    results = []
+    try:
+        if sequence is not None:
+            first = diagnostics.perform("sequence", sequence=sequence)
+        else:
+            first = diagnostics.perform(action)
+        if first is not None:
+            results.append(first)
+        deadline = time.monotonic() + max(2.0, len(sequence or []) * (int(args.hold_ms) / 1000.0 + 0.5) + 2.0)
+        while diagnostics.is_active and time.monotonic() < deadline:
+            results.extend(diagnostics.tick(time.monotonic()))
+            time.sleep(0.005)
+        results.extend(diagnostics.tick(time.monotonic()))
+    except (ControllerError, ValueError) as exc:
+        print(f"error: diagnostic failed: {exc}", file=sys.stderr)
+        exit_code = 2
+    finally:
+        try:
+            diagnostics.stop()
+        except Exception:
+            pass
+        try:
+            controller.release_all()
+        except Exception:
+            pass
+        closer = getattr(controller, "close", None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                pass
+    for item in results:
+        print(
+            f"{item.action}: phase={item.phase} keys={','.join(item.keys) or '-'} "
+            f"sent={item.sent} movement_verified=False note={item.note}"
+        )
+    if mode == "real":
+        print("Diagnostic finished: real OS commands were sent only to the focused allowed window; movement is NOT verified.")
+    else:
+        print("Diagnostic finished: simulated controller only (no real OS input); movement is NOT verified.")
+    return exit_code
+
+
+def cmd_calibrate_routes(args: argparse.Namespace) -> int:
+    catalog = Catalog.load()
+    report = build_calibration_report(catalog)
+    output = getattr(args, "output", None)
+    if output:
+        target = Path(output)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(format_calibration_report(report))
+        if output:
+            print(f"Report written: {output}")
+    return 0
+
+
+def cmd_evaluate_vision(args: argparse.Namespace) -> int:
+    catalog = Catalog.load()
+    profile = load_profile_from_args(
+        catalog,
+        getattr(args, "profiles_dir", None),
+        getattr(args, "profile", None),
+        getattr(args, "field", None),
+        getattr(args, "cannon", None),
+    )
+    detector = build_token_detector(catalog, profile)
+    report = evaluate_annotation_file(
+        detector,
+        args.dataset,
+        iou_threshold=float(getattr(args, "iou", 0.5)),
+        show_progress=bool(getattr(args, "verbose", False)),
+    )
+    payload = report.to_dict()
+    output = getattr(args, "output", None)
+    if output:
+        target = Path(output)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(
+            f"images={payload['images_processed']} tp={payload['tp']} fp={payload['fp']} fn={payload['fn']} "
+            f"precision={payload['precision']:.4f} recall={payload['recall']:.4f} f1={payload['f1']:.4f} "
+            f"mean_ms={payload['processing'].get('mean_ms', 0.0)} report={output}"
+        )
+    else:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if payload["images_processed"] > 0 and not payload["errors"] else 2
 
 
 def cmd_gui(args: argparse.Namespace) -> int:
@@ -404,6 +568,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_cat = sub.add_parser("catalog", help="print loaded fields and token templates as JSON")
     p_cat.set_defaults(func=cmd_catalog)
 
+    p_diag = sub.add_parser(
+        "controller-diagnostic",
+        help="test individual controller/movement actions independent of the full gathering cycle",
+    )
+    p_diag.add_argument("--mode", choices=("simulate", "real"), default="simulate")
+    p_diag.add_argument("--action", choices=DIAGNOSTIC_ACTIONS, default="forward")
+    p_diag.add_argument("--sequence", default="forward,back,left,right", help="comma-separated actions for --action sequence")
+    p_diag.add_argument("--hold-ms", type=nonnegative_int, default=300, help="direction hold duration in ms")
+    p_diag.add_argument("--allow-real-input", action="store_true", help="explicitly allow OS-level input (real mode)")
+    p_diag.add_argument("--window-title", help="game window title substring; required in real mode and must be focused")
+    p_diag.set_defaults(func=cmd_controller_diagnostic)
+
+    p_cal = sub.add_parser(
+        "calibrate-routes",
+        help="report route calibration status and the concrete materials needed for calibration",
+    )
+    p_cal.add_argument("--output", help="write the calibration report JSON to this path")
+    p_cal.add_argument("--json", action="store_true", help="print the JSON report")
+    p_cal.set_defaults(func=cmd_calibrate_routes)
+
+    p_eval = sub.add_parser(
+        "evaluate-vision",
+        help="evaluate recognition precision/recall/F1 on a labelled frame dataset (JSON)",
+    )
+    p_eval.add_argument("--dataset", required=True, help="annotation JSON with labelled real frames")
+    p_eval.add_argument("--profile", help="profile JSON path or profile name inside --profiles-dir")
+    p_eval.add_argument("--profiles-dir", default=None, help="profiles directory (default: user data / profiles)")
+    p_eval.add_argument("--field", help="override profile field id")
+    p_eval.add_argument("--iou", type=float, default=0.5, help="IoU threshold for a matched detection (default 0.5)")
+    p_eval.add_argument("--output", help="write the JSON evaluation report to this path")
+    p_eval.add_argument("--verbose", action="store_true")
+    p_eval.set_defaults(func=cmd_evaluate_vision)
+
     p_probe = sub.add_parser(
         "probe",
         help="safe real-screen diagnostic: capture frames and show OpenCV detections (never sends input)",
@@ -421,6 +618,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="time to switch to the game window before focus is required (default 5000 ms)",
     )
     p_probe.add_argument("--snapshot", help="save annotated best/first frame to this PNG path")
+    p_probe.add_argument("--record-dir", help="write an optional diagnostic session (JSONL, metrics, manifest) to this directory")
+    p_probe.add_argument("--save-frames", action="store_true", help="with --record-dir: save source PNG frames for Replay")
+    p_probe.add_argument("--save-annotated", action="store_true", help="with --record-dir: save annotated PNG frames")
     p_probe.add_argument("--log-dir", default=None, help="directory for rotating application log")
     p_probe.add_argument("--no-log-file", action="store_true", help="log to console only")
     p_probe.add_argument("--verbose", action="store_true", help="verbose logging")

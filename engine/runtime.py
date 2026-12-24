@@ -117,13 +117,20 @@ def build_runtime(
         if not options.window_title:
             raise ConfigError("real mode requires --window-title for focus-loss detection")
         capture = MSSScreenCapture(region=options.region)
-        if not capture.is_available():
-            raise ConfigError("screen capture is unavailable (check permissions or region)")
         try:
-            focus_monitor = create_focus_monitor(options.window_title)
-        except FocusMonitorError as exc:
-            raise ConfigError(str(exc)) from exc
-        controller = _build_real_controller()
+            if not capture.is_available():
+                raise ConfigError("screen capture is unavailable (check permissions or region)")
+            try:
+                focus_monitor = create_focus_monitor(options.window_title)
+            except FocusMonitorError as exc:
+                raise ConfigError(str(exc)) from exc
+            controller = _build_real_controller()
+        except Exception:
+            try:
+                capture.close()
+            except Exception:
+                pass
+            raise
 
     journal = EventJournal(options.journal_path) if options.journal_path is not None else EventJournal(None)
     landmarks_dir = catalog.asset_dir / "landmarks"
@@ -140,6 +147,7 @@ def build_runtime(
         clock=clock,
         default_profile=default_profile,
         focus_grace_s=options.focus_grace_s if options.mode == "real" else 0.0,
+        tick_interval_s=options.tick_interval_s,
     )
     runner = EngineRunner(engine, tick_interval_s=options.tick_interval_s)
     return RuntimeBundle(

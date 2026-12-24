@@ -321,6 +321,7 @@ class TemplateMatcher:
             label=template.label,
             bbox=(x0 + int(loc_x), y0 + int(loc_y), template.width, template.height),
             confidence=confidence,
+            scale=float(template.scale),
         )
 
     def match(self, image_bgr: np.ndarray) -> list[RawMatch]:

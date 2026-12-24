@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -12,6 +13,7 @@ from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QImage, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -35,6 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from capture.focus import create_focus_monitor
 from capture.windows import WindowInfo, format_region, list_windows
 from config import paths
 from config.catalog import Catalog
@@ -45,12 +48,21 @@ from config.diagnostics import (
 )
 from config.models import ConfigError, Profile, TokenSetting, normalize_profile, validate_profile
 from config.profile_store import ProfileStore
+from controller.diagnostics import ControllerDiagnostics, DiagnosticResult
+from controller.simulated import SimulatedController
 from engine.events import EngineEvent, EventKind
 from engine.live_vision import LiveVisionSession, LiveVisionSnapshot
+from engine.preflight import PreflightCheck, RealModeReadiness, check_real_mode_readiness
 from engine.runtime import RuntimeBundle, RuntimeOptions
 from engine.states import ACTIVE_STATES, SessionState
 from i18n import DEFAULT_LOCALE, Translator, locale_display_name
+from telemetry.export import (
+    default_diagnostics_dir,
+    default_export_path,
+    export_diagnostics_bundle,
+)
 from vision.annotate import annotate_frame
+from vision.diagnostics import DiagnosticRecorder, save_frame_snapshot
 
 logger = logging.getLogger("phoenix.ui")
 
@@ -120,6 +132,14 @@ class MainWindow(QMainWindow):
 
         self._enabled_checks: dict[str, QCheckBox] = {}
         self._priority_spins: dict[str, QSpinBox] = {}
+        self._real_readiness: RealModeReadiness | None = None
+        self._diag_controller: Any = None
+        self._diag_is_real = False
+        self._controller_diagnostics: ControllerDiagnostics | None = None
+        self._last_diag_result: DiagnosticResult | None = None
+        self._last_diag_mode = "simulate"
+        self._diag_recorder: DiagnosticRecorder | None = None
+        self._journal_records: list[dict[str, Any]] = []
 
         self._bridge = _GuiBridge(self)
         self._bridge.engine_event.connect(self._on_engine_event)
@@ -141,6 +161,10 @@ class MainWindow(QMainWindow):
         self._log_startup_info()
         self._update_status()
         self._update_controls()
+
+        self._diag_timer = QTimer(self)
+        self._diag_timer.setInterval(20)
+        self._diag_timer.timeout.connect(self._tick_controller_diag)
 
         self._preview_timer = QTimer(self)
         self._preview_timer.setInterval(200)
@@ -213,16 +237,23 @@ class MainWindow(QMainWindow):
         self.real_consent_check = QCheckBox(self.profile_group)
         profile_layout.addWidget(self.real_consent_check, 7, 0, 1, 4)
 
+        self.real_readiness_label = QLabel(self.profile_group)
+        self.real_readiness_label.setWordWrap(True)
+        self.real_readiness_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        profile_layout.addWidget(self.real_readiness_label, 8, 0, 1, 3)
+        self.real_check_button = QPushButton(self.profile_group)
+        profile_layout.addWidget(self.real_check_button, 8, 3)
+
         self.threshold_label = QLabel(self.profile_group)
-        profile_layout.addWidget(self.threshold_label, 8, 0)
+        profile_layout.addWidget(self.threshold_label, 9, 0)
         self.threshold_spin = QDoubleSpinBox(self.profile_group)
         self.threshold_spin.setRange(0.50, 1.00)
         self.threshold_spin.setSingleStep(0.01)
         self.threshold_spin.setDecimals(2)
         self.threshold_spin.setValue(self._base_profile.confidence_threshold)
-        profile_layout.addWidget(self.threshold_spin, 8, 1)
+        profile_layout.addWidget(self.threshold_spin, 9, 1)
         self.threshold_hint_label = QLabel(self.profile_group)
-        profile_layout.addWidget(self.threshold_hint_label, 8, 2, 1, 2)
+        profile_layout.addWidget(self.threshold_hint_label, 9, 2, 1, 2)
         left_layout.addWidget(self.profile_group)
 
         self.field_group = QGroupBox(left)
@@ -238,6 +269,46 @@ class MainWindow(QMainWindow):
         self.cannon_check = QCheckBox(self.field_group)
         field_layout.addWidget(self.cannon_check)
         left_layout.addWidget(self.field_group)
+
+        self.controller_diag_group = QGroupBox(left)
+        diag_layout = QVBoxLayout(self.controller_diag_group)
+        self.controller_diag_hint_label = QLabel(self.controller_diag_group)
+        self.controller_diag_hint_label.setWordWrap(True)
+        diag_layout.addWidget(self.controller_diag_hint_label)
+        diag_grid = QGridLayout()
+        self.diag_forward_button = QPushButton(self.controller_diag_group)
+        self.diag_back_button = QPushButton(self.controller_diag_group)
+        self.diag_left_button = QPushButton(self.controller_diag_group)
+        self.diag_right_button = QPushButton(self.controller_diag_group)
+        self.diag_stop_button = QPushButton(self.controller_diag_group)
+        self.diag_camera_left_button = QPushButton(self.controller_diag_group)
+        self.diag_camera_right_button = QPushButton(self.controller_diag_group)
+        self.diag_release_button = QPushButton(self.controller_diag_group)
+        self.diag_sequence_button = QPushButton(self.controller_diag_group)
+        self._diag_action_buttons = {
+            "forward": self.diag_forward_button,
+            "back": self.diag_back_button,
+            "left": self.diag_left_button,
+            "right": self.diag_right_button,
+            "stop": self.diag_stop_button,
+            "camera_left": self.diag_camera_left_button,
+            "camera_right": self.diag_camera_right_button,
+            "sequence": self.diag_sequence_button,
+        }
+        diag_grid.addWidget(self.diag_forward_button, 0, 0)
+        diag_grid.addWidget(self.diag_back_button, 0, 1)
+        diag_grid.addWidget(self.diag_left_button, 0, 2)
+        diag_grid.addWidget(self.diag_right_button, 0, 3)
+        diag_grid.addWidget(self.diag_stop_button, 1, 0)
+        diag_grid.addWidget(self.diag_camera_left_button, 1, 1)
+        diag_grid.addWidget(self.diag_camera_right_button, 1, 2)
+        diag_grid.addWidget(self.diag_release_button, 1, 3)
+        diag_grid.addWidget(self.diag_sequence_button, 2, 0, 1, 4)
+        diag_layout.addLayout(diag_grid)
+        self.controller_diag_label = QLabel(self.controller_diag_group)
+        self.controller_diag_label.setWordWrap(True)
+        diag_layout.addWidget(self.controller_diag_label)
+        left_layout.addWidget(self.controller_diag_group)
 
         self.tokens_group = QGroupBox(left)
         tokens_layout = QVBoxLayout(self.tokens_group)
@@ -332,6 +403,18 @@ class MainWindow(QMainWindow):
         self.objects_count_label = QLabel(self.preview_group)
         preview_header.addWidget(self.objects_count_label)
         preview_layout.addLayout(preview_header)
+        self.diag_metrics_label = QLabel(self.preview_group)
+        self.diag_metrics_label.setWordWrap(True)
+        preview_layout.addWidget(self.diag_metrics_label)
+        diag_controls = QHBoxLayout()
+        self.save_frame_button = QPushButton(self.preview_group)
+        self.record_diag_button = QPushButton(self.preview_group)
+        self.save_diag_frames_check = QCheckBox(self.preview_group)
+        diag_controls.addWidget(self.save_frame_button)
+        diag_controls.addWidget(self.record_diag_button)
+        diag_controls.addWidget(self.save_diag_frames_check)
+        diag_controls.addStretch(1)
+        preview_layout.addLayout(diag_controls)
         self.preview_label = QLabel(self.preview_group)
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_label.setMinimumSize(320, 190)
@@ -349,6 +432,15 @@ class MainWindow(QMainWindow):
 
         self.log_group = QGroupBox(right)
         log_layout = QVBoxLayout(self.log_group)
+        journal_controls = QHBoxLayout()
+        self.copy_journal_button = QPushButton(self.log_group)
+        self.clear_journal_button = QPushButton(self.log_group)
+        self.export_diagnostics_button = QPushButton(self.log_group)
+        journal_controls.addWidget(self.copy_journal_button)
+        journal_controls.addWidget(self.clear_journal_button)
+        journal_controls.addWidget(self.export_diagnostics_button)
+        journal_controls.addStretch(1)
+        log_layout.addLayout(journal_controls)
         self.journal_view = QPlainTextEdit(self.log_group)
         self.journal_view.setReadOnly(True)
         self.journal_view.setMaximumBlockCount(1000)
@@ -378,6 +470,18 @@ class MainWindow(QMainWindow):
         self.field_combo.currentIndexChanged.connect(self._on_field_changed)
         for check in self._enabled_checks.values():
             check.stateChanged.connect(self._on_token_settings_changed)
+        # v0.2.2 diagnostics, readiness and controller actions
+        self.real_consent_check.toggled.connect(self._on_real_input_changed)
+        self.region_edit.textChanged.connect(self._on_real_input_changed)
+        self.real_check_button.clicked.connect(self._check_real_readiness_clicked)
+        for action, button in self._diag_action_buttons.items():
+            button.clicked.connect(lambda _checked=False, selected=action: self._run_controller_diag(selected))
+        self.diag_release_button.clicked.connect(self._release_controller_diag_clicked)
+        self.save_frame_button.clicked.connect(self._save_frame_clicked)
+        self.record_diag_button.clicked.connect(self._toggle_diag_recording)
+        self.copy_journal_button.clicked.connect(self._copy_journal_clicked)
+        self.clear_journal_button.clicked.connect(self._clear_journal_clicked)
+        self.export_diagnostics_button.clicked.connect(self._export_diagnostics_clicked)
 
     def _safe_environment_report(self) -> EnvironmentReport:
         try:
@@ -460,6 +564,8 @@ class MainWindow(QMainWindow):
         self.browse_frames_button.setText(loc.t("button.browse"))
         self.real_consent_check.setText(loc.t("checkbox.real_consent"))
         self.real_consent_check.setToolTip(loc.t("tooltip.real_consent"))
+        self.real_check_button.setText(loc.t("button.check_real_readiness"))
+        self.real_check_button.setToolTip(loc.t("tooltip.check_real_readiness"))
         self.threshold_label.setText(loc.t("label.cv_threshold"))
         self.threshold_spin.setToolTip(loc.t("tooltip.threshold"))
         self.threshold_hint_label.setText(loc.t("hint.applies_next_run"))
@@ -471,6 +577,19 @@ class MainWindow(QMainWindow):
         self.token_table.setHorizontalHeaderLabels(
             [loc.t("table.token"), loc.t("table.category"), loc.t("table.collect"), loc.t("table.priority")]
         )
+        self.controller_diag_group.setTitle(loc.t("group.controller_diag"))
+        self.controller_diag_hint_label.setText(loc.t("diag.hint"))
+        self.diag_forward_button.setText(loc.t("diag.forward"))
+        self.diag_back_button.setText(loc.t("diag.back"))
+        self.diag_left_button.setText(loc.t("diag.left"))
+        self.diag_right_button.setText(loc.t("diag.right"))
+        self.diag_stop_button.setText(loc.t("diag.stop"))
+        self.diag_camera_left_button.setText(loc.t("diag.camera_left"))
+        self.diag_camera_right_button.setText(loc.t("diag.camera_right"))
+        self.diag_release_button.setText(loc.t("diag.release"))
+        self.diag_sequence_button.setText(loc.t("diag.sequence"))
+        for button in (*self._diag_action_buttons.values(), self.diag_release_button):
+            button.setToolTip(loc.t("diag.tooltip"))
 
         # Mode and field combo item texts keep internal ids in itemData.
         for index in range(self.mode_combo.count()):
@@ -519,6 +638,22 @@ class MainWindow(QMainWindow):
         self.preview_header_label.setText(loc.t("label.preview"))
         self.objects_group.setTitle(loc.t("group.objects"))
         self.log_group.setTitle(loc.t("group.journal"))
+        self.save_frame_button.setText(loc.t("button.save_frame"))
+        self.save_frame_button.setToolTip(loc.t("tooltip.save_frame"))
+        self.save_diag_frames_check.setText(loc.t("checkbox.save_diag_frames"))
+        self.save_diag_frames_check.setToolTip(loc.t("tooltip.save_diag_frames"))
+        self.record_diag_button.setToolTip(loc.t("tooltip.record_diag"))
+        self._update_diag_record_button()
+        self.copy_journal_button.setText(loc.t("button.copy_journal"))
+        self.clear_journal_button.setText(loc.t("button.clear_journal"))
+        self.export_diagnostics_button.setText(loc.t("button.export_diagnostics"))
+        if self._last_diag_result is not None:
+            self.controller_diag_label.setText(
+                loc.diagnostic_result_text(self._last_diag_result, mode=self._last_diag_mode)
+            )
+        else:
+            self.controller_diag_label.setText(loc.t("diag.idle"))
+        self._update_diag_metrics_label()
         if self.preview_label.pixmap() is None or self.preview_label.pixmap().isNull():
             self.preview_label.setText(
                 loc.t("preview.live_starting")
@@ -529,6 +664,8 @@ class MainWindow(QMainWindow):
         self._update_templates_info()
         self._on_field_changed()
         self.mode_info_label.setText(loc.t("label.mode_info", value=loc.mode_title(self._current_mode())))
+        self._update_real_readiness()
+        self._update_diag_metrics_label()
 
     def _on_language_changed(self, index: int) -> None:
         if self._updating_language_combo or self._closing:
@@ -556,6 +693,7 @@ class MainWindow(QMainWindow):
         self.preview_label.setPixmap(QPixmap())
         self._last_preview_key = None
         self.journal_view.clear()
+        self._journal_records.clear()
         self.route_info_label.setText(self.loc.t("label.route_info", value=self.loc.t("value.none")))
         self.target_info_label.setText(
             self.loc.t(
@@ -619,6 +757,7 @@ class MainWindow(QMainWindow):
         if info is not None and self._current_mode() in ("live_vision", "real"):
             self.region_edit.setText(format_region(info.region))
         if self._current_mode() == "real":
+            self._update_real_readiness()
             self._update_controls()
 
     def _refresh_windows_clicked(self) -> None:
@@ -630,6 +769,7 @@ class MainWindow(QMainWindow):
                 title=self.window_combo.currentText() or self.loc.t("value.none"),
             )
         )
+        self._update_real_readiness()
         self._update_controls()
 
     def _browse_frames_clicked(self) -> None:
@@ -754,11 +894,14 @@ class MainWindow(QMainWindow):
         return self.loc.field_name(field_id, fallback)
 
     def _on_field_changed(self, *_args) -> None:
+        if not hasattr(self, "field_info_label"):
+            return
         self.field_info_label.setText(
             self.loc.t("label.field_info", value=self._field_display_name() or self.loc.t("value.none"))
         )
         if self.engine is None:
             self.route_info_label.setText(self.loc.t("label.route_info", value=self.loc.t("value.none")))
+        self._update_real_readiness()
 
     def _on_token_settings_changed(self, *_args) -> None:
         self._update_templates_info()
@@ -781,6 +924,8 @@ class MainWindow(QMainWindow):
         mode = self._current_mode()
         previous_mode = self._mode
         self._mode = mode
+        if previous_mode != mode:
+            self._dispose_controller_diag(reset_label=True)
         if (
             previous_mode != mode
             and self.engine is not None
@@ -805,7 +950,85 @@ class MainWindow(QMainWindow):
                 )
             )
         self._update_status()
+        self._update_real_readiness()
         self._update_controls()
+
+    # ------------------------------------------------------------------ real mode readiness
+    def _compute_real_readiness(self) -> RealModeReadiness | None:
+        if not hasattr(self, "real_readiness_label") or self._current_mode() != "real":
+            return None
+        try:
+            profile = self._profile_from_ui()
+        except ConfigError:
+            profile = self._base_profile
+        report = getattr(self, "_environment_report", None)
+        packages = report.packages if report is not None else None
+        windows = list(self._windows_by_title.keys())
+        window_title = self.window_combo.currentText().strip() or None
+        try:
+            region = self._parse_region_text(self.region_edit.text())
+        except ConfigError as exc:
+            readiness = check_real_mode_readiness(
+                catalog=self.catalog,
+                profile=profile,
+                region=None,
+                window_title=window_title,
+                allow_real_input=self.real_consent_check.isChecked(),
+                windows=windows,
+                packages=packages,
+            )
+            checks = tuple(
+                PreflightCheck("capture", "blocked", str(exc))
+                if check.code == "capture"
+                else check
+                for check in readiness.checks
+            )
+            return RealModeReadiness(checks=checks)
+        return check_real_mode_readiness(
+            catalog=self.catalog,
+            profile=profile,
+            region=region,
+            window_title=window_title,
+            allow_real_input=self.real_consent_check.isChecked(),
+            windows=windows,
+            packages=packages,
+        )
+
+    def _real_readiness_text(self, readiness: RealModeReadiness | None) -> str:
+        loc = self.loc
+        if readiness is None:
+            return ""
+        lines = [loc.t("preflight.banner.ready" if readiness.ready else "preflight.banner.blocked")]
+        for check in readiness.checks:
+            mark = "✓" if check.status == "ok" else ("⚠" if check.status == "warning" else "✖")
+            lines.append(f"{mark} {loc.preflight_text(check)}")
+        return "\n".join(lines)
+
+    def _update_real_readiness(self) -> None:
+        if not hasattr(self, "real_readiness_label"):
+            return
+        visible = self._current_mode() == "real"
+        self.real_readiness_label.setVisible(visible)
+        self.real_check_button.setVisible(visible)
+        if not visible:
+            self._real_readiness = None
+            return
+        readiness = self._compute_real_readiness()
+        self._real_readiness = readiness
+        text = self._real_readiness_text(readiness)
+        self.real_readiness_label.setText(text)
+        self.real_readiness_label.setToolTip(text)
+
+    def _check_real_readiness_clicked(self) -> None:
+        self._update_real_readiness()
+        readiness = self._real_readiness
+        if readiness is None:
+            return
+        level = "info" if readiness.ready else "warning"
+        self._append_journal(self._real_readiness_text(readiness), level=level)
+
+    def _on_real_input_changed(self, *_args) -> None:
+        self._update_real_readiness()
 
     def _parse_region_text(self, text: str) -> tuple[int, int, int, int] | None:
         text = text.strip()
@@ -875,6 +1098,7 @@ class MainWindow(QMainWindow):
                 self.loc.t("title.live_unavailable"), self.loc.t("error.live_factory_missing")
             )
             return
+        self._dispose_controller_diag(reset_label=True)
         self._dispose_bundle()
         self._dispose_live()
         self._live_error = None
@@ -893,6 +1117,11 @@ class MainWindow(QMainWindow):
             self._show_error(self.loc.t("title.live_start_error"), self.loc.runtime_error_message(exc))
             return
         self._live_session = session
+        if self._diag_recorder is not None:
+            try:
+                session.add_recorder(self._diag_recorder)
+            except Exception:
+                logger.exception("cannot attach diagnostic recorder to Live Vision")
         self._base_profile = profile.copy()
         region_text = format_region(options.region) if options.region is not None else self.loc.t("log.live_region_full")
         self._append_journal(
@@ -932,6 +1161,11 @@ class MainWindow(QMainWindow):
         session = self._live_session
         self._live_session = None
         if session is not None:
+            if self._diag_recorder is not None:
+                try:
+                    session.remove_recorder(self._diag_recorder)
+                except Exception:
+                    pass
             try:
                 session.stop()
             except Exception:
@@ -977,6 +1211,7 @@ class MainWindow(QMainWindow):
                 target=target_text,
             )
         )
+        self._update_diag_metrics_label()
         self._update_status()
         self._update_controls()
 
@@ -1001,6 +1236,7 @@ class MainWindow(QMainWindow):
         self._append_journal(
             self.loc.t("log.live_error", message=self.loc.live_error_text(code, detail))
         )
+        self._update_diag_metrics_label()
         self._update_status()
         self._update_controls()
 
@@ -1038,12 +1274,25 @@ class MainWindow(QMainWindow):
         if mode == "live_vision":
             self._start_live_vision()
             return
+        if mode == "real":
+            self._update_real_readiness()
+            readiness = self._real_readiness
+            if readiness is not None and not readiness.ready:
+                reasons = "; ".join(
+                    self.loc.preflight_text(check) for check in readiness.blocking
+                )
+                self._show_error(
+                    self.loc.t("title.start_error"),
+                    self.loc.t("error.preflight_blocked", reasons=reasons),
+                )
+                return
         try:
             profile = self._profile_from_ui()
             options = self._build_runtime_options(mode)
         except ConfigError as exc:
             self._show_error(self.loc.t("title.error_settings"), self.loc.error_message(exc))
             return
+        self._dispose_controller_diag(reset_label=True)
         self._dispose_live()
         self._dispose_bundle()
         self._start_pending = True
@@ -1105,16 +1354,21 @@ class MainWindow(QMainWindow):
             self._stop_live("user_stop")
         elif self.runner is not None:
             self.runner.stop()
+        elif self._controller_diagnostics is not None and self._controller_diagnostics.is_active:
+            self._release_controller_diag_clicked()
 
     def _emergency_clicked(self) -> None:
-        self._append_journal(self.loc.t("log.emergency_pressed"))
+        self._append_journal(self.loc.t("log.emergency_pressed"), level="warning")
+        self._dispose_controller_diag(reset_label=True)
         if self._live_session is not None:
             self._stop_live("emergency_stop")
         elif self.runner is not None:
             self.runner.emergency_stop("gui_emergency_stop")
+        else:
+            self._update_controls()
 
     def _show_error(self, title: str, message: str) -> None:
-        self._append_journal(self.loc.t("log.error_prefix", title=title, message=message))
+        self._append_journal(self.loc.t("log.error_prefix", title=title, message=message), level="error")
         QMessageBox.warning(self, title, message)
 
     # ------------------------------------------------------------------ engine events
@@ -1122,7 +1376,12 @@ class MainWindow(QMainWindow):
         if self._closing or self.engine is None:
             return
         self._start_pending = False
-        self._append_journal(self.loc.format_event(event))
+        if self._diag_recorder is not None:
+            try:
+                self._diag_recorder.record_event(event)
+            except Exception:
+                pass
+        self._append_journal(self.loc.format_event(event), level=None)
         if event.kind == EventKind.WAITING_FOR_FOCUS:
             self._waiting_focus = True
         elif event.kind in (EventKind.FOCUS_ACQUIRED, EventKind.FAULT):
@@ -1168,6 +1427,7 @@ class MainWindow(QMainWindow):
             self._waiting_focus = False
         elif event.kind == EventKind.STATE_CHANGED and event.data.get("to") == "NAVIGATING":
             self._backend_error = None
+        self._update_diag_metrics_label()
         self._update_status()
         self._update_controls()
         if self.engine is not None and self.engine.state == SessionState.STOPPED and not self._start_pending:
@@ -1191,6 +1451,7 @@ class MainWindow(QMainWindow):
             marker = ""
             if proposed_key is not None and (obs.token_type, obs.bbox) == proposed_key:
                 marker = self.loc.t("object.target_marker")
+            bx, by, bw, bh = obs.bbox
             row = self.loc.t(
                 "object.row",
                 marker=marker,
@@ -1199,6 +1460,10 @@ class MainWindow(QMainWindow):
                 x=obs.center[0],
                 y=obs.center[1],
                 priority="",
+            ) + self.loc.t(
+                "object.details",
+                bbox=f"{bx},{by},{bw},{bh}",
+                scale=float(getattr(obs, "scale", 1.0) or 1.0),
             )
             self.objects_list.addItem(row)
         self._update_found_count(len(observations))
@@ -1233,6 +1498,7 @@ class MainWindow(QMainWindow):
             return
         self._last_preview_key = key
         self._update_preview(frame, observations, None)
+        self._update_diag_metrics_label()
 
     def _update_preview(self, frame: Any, observations: list[Any], proposed: Any = None) -> None:
         if frame is None:
@@ -1384,6 +1650,19 @@ class MainWindow(QMainWindow):
         self.browse_frames_button.setEnabled(replay_enabled)
         self.real_consent_check.setVisible(mode == "real")
         self.real_consent_check.setEnabled(config_enabled and mode == "real")
+        self.real_readiness_label.setVisible(mode == "real")
+        self.real_check_button.setVisible(mode == "real")
+        self.real_check_button.setEnabled(config_enabled and mode == "real")
+        for button in (*self._diag_action_buttons.values(), self.diag_release_button):
+            button.setEnabled(config_enabled)
+        self.save_frame_button.setEnabled(not self._closing)
+        self.record_diag_button.setEnabled(not self._closing)
+        self.save_diag_frames_check.setEnabled(not self._closing and self._diag_recorder is None)
+        self.copy_journal_button.setEnabled(not self._closing)
+        self.clear_journal_button.setEnabled(not self._closing)
+        self.export_diagnostics_button.setEnabled(not self._closing)
+        self._update_real_readiness()
+        self._update_diag_record_button()
 
         if self._live_session is not None:
             self.start_button.setEnabled(False)
@@ -1393,11 +1672,14 @@ class MainWindow(QMainWindow):
             self.emergency_button.setEnabled(True)
             return
         if self.engine is None:
+            diag_active = bool(
+                self._controller_diagnostics is not None and self._controller_diagnostics.is_active
+            )
             self.start_button.setEnabled(config_enabled)
             self.pause_button.setEnabled(False)
             self.resume_button.setEnabled(False)
-            self.stop_button.setEnabled(False)
-            self.emergency_button.setEnabled(False)
+            self.stop_button.setEnabled(diag_active)
+            self.emergency_button.setEnabled(diag_active)
             return
         state = self.engine.state
         idle_or_stopped = state in (SessionState.IDLE, SessionState.STOPPED) and not self._start_pending
@@ -1407,11 +1689,436 @@ class MainWindow(QMainWindow):
         self.stop_button.setEnabled(state in ACTIVE_STATES or state in (SessionState.PAUSED, SessionState.RECOVERING))
         self.emergency_button.setEnabled(state in ACTIVE_STATES or state in (SessionState.PAUSED, SessionState.RECOVERING))
 
+    # ------------------------------------------------------------------ controller diagnostics
+    def _prepare_controller_diagnostics(self) -> tuple[Any, str] | None:
+        mode = self._current_mode()
+        if mode == "real":
+            if not self.real_consent_check.isChecked():
+                self._show_error(
+                    self.loc.t("title.error_settings"),
+                    self.loc.t("error.real_consent_required"),
+                )
+                return None
+            title = self.window_combo.currentText().strip()
+            if not title:
+                self._show_error(
+                    self.loc.t("title.error_settings"),
+                    self.loc.t("error.real_window_title_required"),
+                )
+                return None
+            try:
+                monitor = create_focus_monitor(title)
+                focused = bool(monitor.has_focus())
+            except Exception as exc:
+                self._show_error(
+                    self.loc.t("title.error_settings"),
+                    self.loc.t("error.focus_monitor_unavailable") + f" ({exc})",
+                )
+                return None
+            if not focused:
+                self._show_error(
+                    self.loc.t("title.error_settings"),
+                    self.loc.t("error.diag_real_focus_required"),
+                )
+                return None
+            if self._diag_controller is None or not self._diag_is_real:
+                self._dispose_controller_diag(reset_label=False)
+                try:
+                    from controller.pynput_controller import PynputController
+
+                    self._diag_controller = PynputController()
+                except Exception as exc:
+                    self._show_error(
+                        self.loc.t("title.error_settings"),
+                        self.loc.t(
+                            "error.diag_controller_init",
+                            detail=self.loc.runtime_error_message(exc),
+                        ),
+                    )
+                    return None
+                self._diag_is_real = True
+            result_mode = "real"
+        else:
+            if self._diag_controller is None or self._diag_is_real:
+                self._dispose_controller_diag(reset_label=False)
+                self._diag_controller = SimulatedController(initial_cursor=(320.0, 180.0))
+                self._diag_is_real = False
+            result_mode = "simulate"
+        if (
+            self._controller_diagnostics is None
+            or self._controller_diagnostics.controller is not self._diag_controller
+        ):
+            self._controller_diagnostics = ControllerDiagnostics(
+                self._diag_controller,
+                clock=time.monotonic,
+                hold_ms=300,
+            )
+        return self._controller_diagnostics, result_mode
+
+    def _run_controller_diag(self, action: str) -> None:
+        if self._closing:
+            return
+        prepared = self._prepare_controller_diagnostics()
+        if prepared is None:
+            return
+        diagnostics, mode = prepared
+        try:
+            if action == "sequence":
+                result = diagnostics.perform("sequence", sequence=("forward", "back", "left", "right"))
+            else:
+                result = diagnostics.perform(action)
+        except Exception as exc:
+            self._show_error(
+                self.loc.t("title.error_settings"),
+                self.loc.runtime_error_message(exc),
+            )
+            return
+        if result is not None:
+            self._on_diag_result(result, mode)
+        if diagnostics.is_active and not self._diag_timer.isActive():
+            self._diag_timer.start()
+        self._update_controls()
+
+    def _on_diag_result(self, result: DiagnosticResult, mode: str) -> None:
+        self._last_diag_result = result
+        self._last_diag_mode = mode
+        text = self.loc.diagnostic_result_text(result, mode=mode)
+        self.controller_diag_label.setText(text)
+        self.controller_diag_label.setToolTip(self.loc.t("diag.hint"))
+        level = "error" if result.phase == "error" else "info"
+        self._append_journal(text, level=level)
+
+    def _tick_controller_diag(self) -> None:
+        diagnostics = self._controller_diagnostics
+        if diagnostics is None:
+            timer = getattr(self, "_diag_timer", None)
+            if timer is not None:
+                timer.stop()
+            return
+        try:
+            results = diagnostics.tick(time.monotonic())
+        except Exception as exc:
+            self._show_error(
+                self.loc.t("title.error_settings"),
+                self.loc.runtime_error_message(exc),
+            )
+            results = []
+        for result in results:
+            self._on_diag_result(result, self._last_diag_mode)
+        if not diagnostics.is_active and self._diag_timer.isActive():
+            self._diag_timer.stop()
+
+    def _release_controller_diag_clicked(self) -> None:
+        diagnostics = self._controller_diagnostics
+        if diagnostics is None:
+            self.controller_diag_label.setText(self.loc.t("diag.idle"))
+            return
+        try:
+            result = diagnostics.stop()
+        except Exception as exc:
+            self._show_error(
+                self.loc.t("title.error_settings"),
+                self.loc.runtime_error_message(exc),
+            )
+            return
+        finally:
+            if self._diag_timer.isActive():
+                self._diag_timer.stop()
+        self._on_diag_result(result, self._last_diag_mode)
+
+    def _dispose_controller_diag(self, *, reset_label: bool = True) -> None:
+        timer = getattr(self, "_diag_timer", None)
+        if timer is not None:
+            timer.stop()
+        diagnostics = getattr(self, "_controller_diagnostics", None)
+        if diagnostics is not None:
+            try:
+                diagnostics.close()
+            except Exception:
+                pass
+            self._controller_diagnostics = None
+        controller = getattr(self, "_diag_controller", None)
+        self._diag_controller = None
+        self._diag_is_real = False
+        if controller is not None:
+            try:
+                controller.release_all()
+            except Exception:
+                pass
+            closer = getattr(controller, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:
+                    pass
+        if reset_label:
+            self._last_diag_result = None
+            if hasattr(self, "controller_diag_label"):
+                self.controller_diag_label.setText(self.loc.t("diag.idle"))
+
+    # ------------------------------------------------------------------ vision diagnostics
+    def _current_vision_metrics(self) -> Any:
+        session = self._live_session
+        if session is not None:
+            metrics = getattr(session, "last_metrics", None)
+            if metrics is not None:
+                return metrics
+            snapshot = self._live_snapshot
+            if snapshot is not None:
+                return snapshot
+        engine = self.engine
+        if engine is not None:
+            tracker = getattr(engine, "vision_metrics", None)
+            if tracker is not None:
+                try:
+                    return tracker.snapshot()
+                except Exception:
+                    return None
+        return None
+
+    def _update_diag_metrics_label(self) -> None:
+        if not hasattr(self, "diag_metrics_label"):
+            return
+        text = self.loc.vision_metrics_text(self._current_vision_metrics())
+        self.diag_metrics_label.setText(text)
+        self.diag_metrics_label.setToolTip(text)
+
+    def _current_frame_context(self) -> tuple[Any, list[Any], Any] | None:
+        if self._live_session is not None:
+            snapshot = self._live_snapshot or getattr(self._live_session, "last_snapshot", None)
+            if snapshot is not None and snapshot.frame is not None:
+                return snapshot.frame, list(snapshot.observations), snapshot.proposed
+            return None
+        engine = self.engine
+        if engine is not None:
+            frame = getattr(engine, "last_frame", None)
+            if frame is not None:
+                return frame, list(getattr(engine, "last_observations", []) or []), None
+        return None
+
+    def _save_frame_clicked(self) -> bool:
+        context = self._current_frame_context()
+        if context is None:
+            self._append_journal(self.loc.t("log.frame_save_no_data"), level="warning")
+            return False
+        frame, observations, proposed = context
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        directory = default_diagnostics_dir()
+        if self._live_session is not None and self._live_snapshot is not None:
+            name = f"live_frame_{stamp}_{self._live_snapshot.frame_index}"
+        elif self._live_session is not None:
+            name = f"live_frame_{stamp}"
+        else:
+            name = f"session_frame_{stamp}"
+        try:
+            source_path, annotated_path = save_frame_snapshot(
+                directory / name, frame, observations, proposed
+            )
+        except Exception as exc:
+            self._show_error(self.loc.t("title.error_export"), self.loc.runtime_error_message(exc))
+            return False
+        if source_path is None and annotated_path is None:
+            self._append_journal(self.loc.t("log.frame_save_no_data"), level="warning")
+            return False
+        self._append_journal(
+            self.loc.t(
+                "log.frame_saved",
+                source=str(source_path) if source_path is not None else self.loc.t("value.none"),
+                annotated=str(annotated_path) if annotated_path is not None else self.loc.t("value.none"),
+            )
+        )
+        return True
+
+    def _update_diag_record_button(self) -> None:
+        if not hasattr(self, "record_diag_button"):
+            return
+        recording = self._diag_recorder is not None
+        self.record_diag_button.setText(
+            self.loc.t("button.stop_record_diag" if recording else "button.record_diag")
+        )
+
+    def _toggle_diag_recording(self) -> None:
+        if self._diag_recorder is not None:
+            self._stop_diag_recording()
+            return
+        directory = default_diagnostics_dir() / f"session_{time.strftime('%Y%m%d_%H%M%S')}"
+        save_frames = self.save_diag_frames_check.isChecked()
+        try:
+            recorder = DiagnosticRecorder(
+                directory,
+                save_source_frames=save_frames,
+                save_annotated_frames=save_frames,
+            ).open(
+                metadata={
+                    "source": "gui",
+                    "mode": self._current_mode(),
+                    "profile": self._base_profile.name,
+                    "threshold": self._base_profile.confidence_threshold,
+                    "scales": list(self._base_profile.detection_scales),
+                    "collection_mechanic": self._base_profile.collection_mechanic,
+                    "template_count": len(self.catalog.token_order),
+                    "save_frames": save_frames,
+                },
+                locale=self.loc.locale,
+            )
+        except Exception as exc:
+            self._show_error(self.loc.t("title.error_export"), self.loc.runtime_error_message(exc))
+            return
+        self._diag_recorder = recorder
+        session = self._live_session
+        if session is not None:
+            try:
+                session.add_recorder(recorder)
+            except Exception:
+                pass
+        self._update_diag_record_button()
+        self._append_journal(self.loc.t("log.diag_record_started", path=str(recorder.directory)))
+
+    def _stop_diag_recording(self) -> None:
+        recorder = self._diag_recorder
+        self._diag_recorder = None
+        if recorder is None:
+            self._update_diag_record_button()
+            return
+        session = self._live_session
+        if session is not None:
+            try:
+                session.remove_recorder(recorder)
+            except Exception:
+                pass
+        stats = None
+        if self.engine is not None:
+            try:
+                stats = self.engine.stats.snapshot()
+            except Exception:
+                stats = None
+        try:
+            recorder.close(
+                stats=stats,
+                extra={
+                    "mode": self._current_mode(),
+                    "live_running": self._live_session is not None,
+                    "live_error": self._live_error,
+                },
+                journal_entries=self._structured_journal_entries(),
+            )
+        except Exception:
+            logger.exception("failed to close diagnostic recorder")
+        self._update_diag_record_button()
+        self._append_journal(self.loc.t("log.diag_record_stopped", path=str(recorder.directory)))
+
+    def _structured_journal_entries(self) -> list[dict[str, Any]]:
+        bundle = self.bundle
+        if bundle is not None:
+            journal = getattr(bundle, "journal", None)
+            entries = getattr(journal, "entries", None)
+            if entries:
+                return list(entries)
+        return list(self._journal_records)
+
+    def _copy_journal_clicked(self) -> bool:
+        text = self.journal_view.toPlainText()
+        try:
+            clipboard = QApplication.clipboard()
+            if clipboard is None:
+                raise RuntimeError("clipboard unavailable")
+            clipboard.setText(text)
+        except Exception as exc:
+            self._append_journal(self.loc.t("log.journal_copy_failed", error=str(exc)), level="error")
+            return False
+        self._append_journal(self.loc.t("log.journal_copied"))
+        return True
+
+    def _clear_journal_clicked(self) -> None:
+        self.journal_view.clear()
+        self._journal_records.clear()
+        self._append_journal(self.loc.t("log.journal_clear"))
+
+    def _export_diagnostics_to(self, path: str | Path) -> Path | None:
+        try:
+            metrics = self._current_vision_metrics()
+            vision_payload: dict[str, Any] = {}
+            if metrics is not None:
+                if hasattr(metrics, "to_dict"):
+                    vision_payload["metrics"] = metrics.to_dict()
+                elif hasattr(metrics, "capture_fps"):
+                    vision_payload["metrics"] = {
+                        "frames": int(getattr(metrics, "frame_index", 0) or 0),
+                        "capture_fps": float(getattr(metrics, "capture_fps", 0.0) or 0.0),
+                        "process_fps": float(getattr(metrics, "process_fps", 0.0) or 0.0),
+                        "process_ms": float(getattr(metrics, "process_ms", 0.0) or 0.0),
+                        "resolution": list(metrics.resolution) if getattr(metrics, "resolution", None) else None,
+                        "template_count": int(getattr(metrics, "template_count", 0) or 0),
+                        "threshold": float(getattr(metrics, "threshold", 0.0) or 0.0),
+                        "missed_frames": int(getattr(metrics, "missed_frames", 0) or 0),
+                    }
+            session = self._live_session
+            if session is not None:
+                vision_payload["live_session"] = {
+                    "frame_index": int(getattr(session, "last_snapshot").frame_index)
+                    if getattr(session, "last_snapshot", None) is not None
+                    else 0,
+                    "observations": len(getattr(session, "last_snapshot").observations)
+                    if getattr(session, "last_snapshot", None) is not None
+                    else 0,
+                }
+            stats = None
+            if self.engine is not None:
+                stats = self.engine.stats.snapshot()
+            target = export_diagnostics_bundle(
+                default_export_path() if path is None else path,
+                locale=self.loc.locale,
+                environment=getattr(self, "_environment_report", None),
+                stats=stats,
+                vision=vision_payload or None,
+                journal_entries=self._structured_journal_entries(),
+                profile=self._base_profile,
+                extra={
+                    "mode": self._current_mode(),
+                    "live_running": self._live_session is not None,
+                    "live_error": self._live_error,
+                    "recording": self._diag_recorder is not None,
+                },
+            )
+        except Exception as exc:
+            self._show_error(self.loc.t("title.error_export"), self.loc.runtime_error_message(exc))
+            return None
+        self._append_journal(self.loc.t("log.diagnostics_exported", path=str(target)))
+        return target
+
+    def _export_diagnostics_clicked(self) -> None:
+        default = default_export_path()
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            self.loc.t("dialog.export_diagnostics"),
+            str(default),
+            "JSON (*.json)",
+        )
+        if path:
+            self._export_diagnostics_to(path)
+
     # ------------------------------------------------------------------ journal and shutdown
-    def _append_journal(self, text: str) -> None:
+    def _append_journal(self, text: str, *, level: str | None = "info") -> None:
+        if level is not None:
+            prefix = self.loc.journal_prefix(level)
+            line = prefix + str(text)
+        else:
+            line = str(text)
+        records = getattr(self, "_journal_records", None)
+        if records is not None:
+            records.append(
+                {
+                    "wall_time": time.time(),
+                    "level": level or "info",
+                    "text": str(text),
+                    "line": line,
+                }
+            )
+            if len(records) > 2000:
+                del records[: len(records) - 2000]
         view = getattr(self, "journal_view", None)
         if view is not None:
-            view.appendPlainText(text)
+            view.appendPlainText(line)
 
     def shutdown(self) -> None:
         if self._shutdown_done:
@@ -1424,6 +2131,14 @@ class MainWindow(QMainWindow):
                 timer.stop()
         except Exception:
             pass
+        try:
+            self._dispose_controller_diag(reset_label=False)
+        except Exception:
+            logger.exception("error disposing controller diagnostics")
+        try:
+            self._stop_diag_recording()
+        except Exception:
+            logger.exception("error stopping diagnostic recording")
         self._dispose_live()
         self._dispose_bundle()
 

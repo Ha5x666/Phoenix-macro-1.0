@@ -21,7 +21,9 @@ from config.catalog import Catalog
 from config.models import Profile, normalize_profile, validate_profile
 from vision.annotate import annotate_frame
 from vision.detectors import TemplateTokenDetector
+from vision.diagnostics import DiagnosticRecorder
 from vision.image_io import imwrite
+from vision.metrics import VisionMetricsTracker
 from vision.models import Observation
 
 
@@ -35,6 +37,8 @@ class ProbeResult:
     snapshot_path: str | None = None
     error: str | None = None
     elapsed_s: float = 0.0
+    diagnostics_dir: str | None = None
+    missed_frames: int = 0
 
 
 def run_probe(
@@ -47,6 +51,10 @@ def run_probe(
     frame_interval_s: float = 0.35,
     snapshot_path: str | Path | None = None,
     startup_grace_s: float = 0.0,
+    record_dir: str | Path | None = None,
+    save_source_frames: bool = False,
+    save_annotated_frames: bool = False,
+    perf_clock: Callable[[], float] = time.perf_counter,
     capture: CaptureSource | None = None,
     detector: TemplateTokenDetector | None = None,
     focus_monitor: FocusMonitor | None = None,
@@ -63,6 +71,14 @@ def run_probe(
         raise ValueError("startup_grace_s must not be negative")
     profile = validate_profile(normalize_profile(profile, catalog), catalog)
     result = ProbeResult()
+    probe_log_lines: list[dict] = []
+    raw_output = output
+
+    def emit(line: str) -> None:
+        probe_log_lines.append({"wall_time": time.time(), "message": str(line)})
+        raw_output(line)
+
+    output = emit
 
     if capture is None:
         capture = MSSScreenCapture(region=normalize_region(region))
@@ -82,6 +98,33 @@ def run_probe(
     target_snapshot = Path(snapshot_path) if snapshot_path is not None else None
     if target_snapshot is not None and target_snapshot.suffix.lower() != ".png":
         target_snapshot = target_snapshot.with_suffix(".png")
+
+    template_count = getattr(detector, "template_count", None)
+    if template_count is None:
+        template_count = len(catalog.token_order)
+    metrics_tracker = VisionMetricsTracker(
+        threshold=profile.confidence_threshold,
+        template_count=int(template_count),
+        clock=clock,
+    )
+    recorder: DiagnosticRecorder | None = None
+    if record_dir is not None:
+        recorder = DiagnosticRecorder(
+            record_dir,
+            save_source_frames=save_source_frames,
+            save_annotated_frames=save_annotated_frames,
+        ).open(
+            metadata={
+                "source": "probe",
+                "profile": profile.name,
+                "threshold": profile.confidence_threshold,
+                "scales": list(profile.detection_scales),
+                "region": list(region) if region is not None else None,
+                "window_title": window_title,
+                "sample_interval_s": frame_interval_s,
+            }
+        )
+        result.diagnostics_dir = str(recorder.directory)
 
     started_at = float(clock())
     grace_deadline = started_at + float(startup_grace_s)
@@ -126,6 +169,7 @@ def run_probe(
                 active_started_at = now
                 if waiting_reported:
                     output("FOCUS ACQUIRED: starting probe")
+            capture_started = perf_clock()
             try:
                 available = bool(capture.is_available())
                 if not available:
@@ -137,12 +181,32 @@ def run_probe(
                 result.error = str(exc)
                 output(f"CAPTURE UNAVAILABLE: {exc}")
                 break
+            capture_s = perf_clock() - capture_started
 
             frame.timestamp = float(clock())
             result.frames += 1
             if first_frame is None:
                 first_frame = frame
+            vision_started = perf_clock()
             observations = detector.detect(frame)
+            process_s = perf_clock() - vision_started
+            metrics = metrics_tracker.record(
+                capture_s=capture_s,
+                process_s=process_s,
+                resolution=(frame.width, frame.height),
+                detected_count=len(observations),
+                now=frame.timestamp,
+                interval_s=frame_interval_s,
+            )
+            result.missed_frames = metrics.missed_frames
+            if recorder is not None:
+                recorder.record_frame(
+                    frame_index=result.frames,
+                    frame=frame,
+                    observations=observations,
+                    timestamp=frame.timestamp,
+                    metrics=metrics,
+                )
             if observations:
                 result.frames_with_detections += 1
                 result.total_detections += len(observations)
@@ -164,6 +228,24 @@ def run_probe(
                 break
             sleep_fn(min(frame_interval_s, remaining))
     finally:
+        if recorder is not None:
+            try:
+                recorder.close(
+                    stats={
+                        "frames": result.frames,
+                        "frames_with_detections": result.frames_with_detections,
+                        "total_detections": result.total_detections,
+                        "unique_tokens": dict(result.unique_tokens),
+                    },
+                    extra={
+                        "focus_lost": result.focus_lost,
+                        "error": result.error,
+                        "frames": result.frames,
+                    },
+                    journal_entries=probe_log_lines,
+                )
+            except Exception:
+                pass
         try:
             capture.close()
         except Exception:

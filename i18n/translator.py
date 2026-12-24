@@ -166,6 +166,102 @@ class Translator:
             return self.t(key, detail=detail or "")
         return self.t("live.error.generic", detail=detail or str(code or ""))
 
+    # ------------------------------------------------------------------ v0.2.2 helpers
+    def journal_level_label(self, level: str) -> str:
+        key = f"journal.level.{level}"
+        return self.t(key) if key in self._table() else str(level).upper()
+
+    def journal_prefix(self, level: str = "info", wall_time: float | None = None, timestamp: float | None = None) -> str:
+        """Human-readable time + severity marker for journal lines."""
+        time_text = ""
+        if wall_time:
+            import time as _time
+
+            time_text = _time.strftime("%H:%M:%S", _time.localtime(float(wall_time)))
+        elif timestamp is not None:
+            time_text = f"+{float(timestamp):.3f}s"
+        level_label = self.journal_level_label(level)
+        if time_text:
+            return f"[{time_text}] [{level_label}] "
+        return f"[{level_label}] "
+
+    def event_level(self, kind: str, data: Mapping[str, Any] | None = None) -> str:
+        data = data or {}
+        if kind in ("fault", "error"):
+            return "error"
+        if kind in ("collect_unconfirmed", "waiting_for_focus", "target_lost"):
+            return "warning"
+        if kind == "stopped" and data.get("emergency"):
+            return "warning"
+        return "info"
+
+    def preflight_text(self, check: Any) -> str:
+        code = str(getattr(check, "code", ""))
+        status = str(getattr(check, "status", "warning"))
+        detail = str(getattr(check, "detail", "") or "")
+        key = f"preflight.{code}.{status}"
+        if key in self._table():
+            return self.t(key, detail=detail)
+        return f"{code}: {detail or status}"
+
+    def diagnostic_action_text(self, action: str) -> str:
+        key = f"diag.action.{action}"
+        return self.t(key) if key in self._table() else str(action)
+
+    def diagnostic_state_text(self, phase: str) -> str:
+        key = f"diag.state.{phase}"
+        return self.t(key) if key in self._table() else str(phase)
+
+    def diagnostic_result_text(self, result: Any, *, mode: str = "simulate") -> str:
+        action = str(getattr(result, "action", "stop"))
+        phase = str(getattr(result, "phase", "completed"))
+        keys_value = getattr(result, "keys", ()) or ()
+        keys_text = ", ".join(str(key) for key in keys_value) if keys_value else self.t("value.none")
+        mode_key = "diag.mode.real" if mode == "real" else "diag.mode.simulate"
+        action_key = "diag.action.release" if action == "stop" and mode == "simulate" else f"diag.action.{action}"
+        action_text = self.t(action_key) if action_key in self._table() else self.diagnostic_action_text(action)
+        return self.t(
+            "diag.result",
+            mode=self.t(mode_key),
+            action=action_text,
+            state=self.diagnostic_state_text(phase),
+            keys=keys_text,
+        )
+
+    def mechanic_name(self, mechanic: str) -> str:
+        key = f"mechanic.{mechanic}"
+        return self.t(key) if key in self._table() else str(mechanic)
+
+    def vision_metrics_text(self, metrics: Any) -> str:
+        if metrics is None:
+            return self.t("diag_metrics.idle")
+        if isinstance(metrics, Mapping):
+            getter = metrics.get
+        else:
+            getter = lambda name, default=None: getattr(metrics, name, default)  # noqa: E731
+        frames = int(getter("frames", 0) or 0)
+        capture_fps = float(getter("capture_fps", 0.0) or 0.0)
+        process_fps = float(getter("process_fps", 0.0) or 0.0)
+        process_ms = float(getter("process_ms", 0.0) or 0.0)
+        resolution = getter("resolution", None)
+        if resolution and len(resolution) >= 2:
+            resolution_text = f"{int(resolution[0])}×{int(resolution[1])}"
+        else:
+            resolution_text = self.t("diag_metrics.resolution_unknown")
+        if frames <= 0 and capture_fps <= 0.0 and process_ms <= 0.0:
+            return self.t("diag_metrics.idle")
+        return self.t(
+            "label.diag_metrics",
+            capture_fps=capture_fps,
+            process_fps=process_fps,
+            process_ms=process_ms,
+            resolution=resolution_text,
+            templates=int(getter("template_count", 0) or 0),
+            threshold=float(getter("threshold", 0.0) or 0.0),
+            detected=int(getter("detected_count", 0) or 0),
+            missed=int(getter("missed_frames", 0) or 0),
+        )
+
     # ------------------------------------------------------------------ errors from backend
     def error_message(self, exc: BaseException | str) -> str:
         message = str(exc)
@@ -220,7 +316,9 @@ class Translator:
         data: Mapping[str, Any] = getattr(event, "data", {}) or {}
         state = str(getattr(event, "state", ""))
         timestamp = float(getattr(event, "timestamp", 0.0) or 0.0)
-        prefix = f"[{timestamp:8.3f}] "
+        wall_time = float(getattr(event, "wall_time", 0.0) or 0.0)
+        level = self.event_level(kind, data)
+        prefix = self.journal_prefix(level, wall_time=wall_time or None, timestamp=timestamp)
         try:
             if kind == "state_changed":
                 body = self.t(

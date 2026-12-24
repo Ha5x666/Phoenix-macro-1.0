@@ -13,6 +13,16 @@ from .matcher import (
     TemplateMatcher,
     load_reference_template,
 )
+from .diagnostics import DiagnosticRecorder, save_frame_snapshot
+from .evaluation import (
+    EvaluationImage,
+    EvaluationReport,
+    GroundTruthObject,
+    evaluate_annotation_file,
+    evaluate_detector,
+    load_annotation_file,
+)
+from .metrics import VisionMetricsSnapshot, VisionMetricsTracker
 from .models import (
     LandmarkMatch,
     Observation,
@@ -22,6 +32,10 @@ from .models import (
 )
 
 __all__ = [
+    "DiagnosticRecorder",
+    "EvaluationImage",
+    "EvaluationReport",
+    "GroundTruthObject",
     "LandmarkDetectorProtocol",
     "LandmarkMatch",
     "Observation",
@@ -33,7 +47,13 @@ __all__ = [
     "TemplateTokenDetector",
     "TokenDetector",
     "VisionError",
+    "VisionMetricsSnapshot",
+    "VisionMetricsTracker",
     "annotate_frame",
     "build_token_detector",
+    "evaluate_annotation_file",
+    "evaluate_detector",
+    "load_annotation_file",
     "load_reference_template",
+    "save_frame_snapshot",
 ]

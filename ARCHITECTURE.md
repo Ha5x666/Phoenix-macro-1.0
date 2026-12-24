@@ -1,4 +1,4 @@
-# Архитектура Phoenix / Bees Farm Macro (MVP 0.1.0)
+# Архитектура Phoenix / Bees Farm Macro (MVP 0.2.2)
 
 ## 1. Принципы
 
@@ -237,3 +237,43 @@ MSSScreenCapture → TemplateTokenDetector → TargetSelector(profile.tokens, th
 - **События и ошибки**: `Engine`/`LiveVisionSession` не знают о локализах и возвращают внутренние коды/структурированные данные; `Translator.format_event()` и `live_error_text()`/`error_message()` формируют русский или английский текст для журнала и диалогов. Технические журналы `phoenix.log`/`journal.jsonl` сохраняют машинные идентификаторы для диагностики.
 - **Локализация первого запуска и ограничений**: `EnvironmentReport.localized_limitations(translator)` и `ui/first_run.py: format_first_run_html(report, translator)` строят отчёт на выбранном языке; диалог обёрнут в прокручиваемую область.
 - **Проверка вёрстки**: реальные скриншоты окна под Windows (`ru_RU`/`en_US`, режимы Симуляция/Реальное управление) проверены: кириллица корректна, обрезаний нет; колонка категорий имеет фиксированную ширину 130 px, длинные статусы и подсказки переносятся.
+
+## 17. Развитие backend и диагностики (0.2.2)
+
+### 17.1 Готовность реального управления
+
+- `engine/preflight.py`: `check_real_mode_readiness(catalog, profile, region, window_title, allow_real_input, windows, packages) -> RealModeReadiness` — чистые проверки без создания контроллера и без ввода. Коды проверок: `consent`, `profile`, `route` (с учётом `cannon_enabled`), `window_title`, `window_visible` (предупреждение, если заголовок не найден среди видимых окон), `capture` (область + MSS), `focus_monitor` (платформа/PyObjC/разрешения), `controller` (pynput). Статусы `ok`/`warning`/`blocked`; только `blocked` запрещает запуск.
+- GUI: панель «Проверить готовность» под подтверждением Real обновляется при вводе; «Запустить» при наличии блокирующих пунктов показывает локализованный список причин и не создаёт runtime. `build_runtime` дополнительно закрывает уже созданный захват, если инициализация фокуса/контроллера не удалась.
+- При потере фокуса/паузе/стопе/аварийной остановке/исключении движок и `ControllerDiagnostics` вызывают `release_all()`; удерживаемые клавиши отпускаются.
+
+### 17.2 Контроллер и движение
+
+- `controller/movement.py`: `DIRECTION_KEYS` (`w/s/a/d`) и `CAMERA_KEYS` (`left/right/up/down`) — явные обычные клавиши; `FrameProgressFeedback` сравнивает кадры и возвращает наблюдаемый прогресс/отсутствие изменений (не мировые координаты); `MovementSupervisor` считает шаги без прогресса и определяет застревание. `TargetNavigator` по-прежнему корректирует направление курсора по свежему наблюдению цели каждый tick; таймаут приближения → `StuckError`.
+- `controller/diagnostics.py`: `ControllerDiagnostics` — неблокирующая диагностика отдельных действий (`forward/back/left/right/stop/camera_left/camera_right/sequence`): удержание клавиши с отпусканием по `tick(now)`, камера — tap, `stop()` отпускает активную клавишу, очищает очередь и вызывает `release_all()`. `DiagnosticResult.movement_verified` всегда `False`; отправка команды не считается подтверждённым перемещением. CLI: `controller-diagnostic` (реальный режим требует `--allow-real-input`, `--window-title` и фокус выбранного окна).
+
+### 17.3 Механика сбора и приоритеты
+
+- `gather/mechanic.py`: `CollectionMechanic` с явными реализациями `pointer_click` (иллюстративный клик, по умолчанию для совместимости) и `proximity` (без клика, для проверки механики физического приближения). Профиль хранит `collection.mechanic` (`COLLECTION_MECHANICS` в `config/models.py`); старые профили без секции загружаются как `pointer_click`.
+- Результат сбора в любом случае проверяется `FrameChangeVerifier`: исчезновение токена без изменения сцены вне его bbox — не подтверждение. Счётчики: `collect_attempts`, `confirmed_collections`, `unconfirmed_collections` (+ алиасы `failed_collect_attempts`, `confirmed_results`, `unconfirmed_results`).
+- **Исправление приоритета в событиях**: `_before_target` теперь хранит `Candidate` (а не `Observation`), поэтому события `collect_confirmed`/`collect_unconfirmed` содержат исходные `priority` и `cost` выбранной цели; раньше отсутствие поля давало приоритет 0 в журнале.
+
+### 17.4 Диагностика зрения и сохранение сессий
+
+- `vision/metrics.py: VisionMetricsTracker` — rolling-метрики: `capture_fps` (измеренный темп цикла захвата), `process_fps` (`1 / среднее время OpenCV`), `process_ms`, разрешение, число шаблонов, порог, найдено объектов, пропущенные кадры (переполнение интервала). Используется в `Engine` (с `tick_interval_s`) и `LiveVisionSession`; поля добавлены в `LiveVisionSnapshot` со значениями по умолчанию (обратная совместимость).
+- `vision/matcher.py`/`vision/models.py`: `RawMatch.scale` и `Observation.scale` (масштаб шаблона, давший лучшее совпадение) пробрасываются из `TemplateMatcher` через `TemplateTokenDetector`; `Observation.to_dict()` включает `scale` и `bbox`/`center`/`confidence`.
+- `vision/diagnostics.py: DiagnosticRecorder` — фоновая очередь (по умолчанию 64 задачи, при переполнении фиксируется `dropped_records` и вызывающий не блокируется). Артефакты сессии: `session.json` (настройки/сводка/классы), `detections.jsonl` (кадр, объекты с bbox/center/confidence/scale, предлагаемая цель, метрики), `events.jsonl`, `journal.jsonl`, опционально `replay_frames/frame_XXXXXX.png` (источник для Replay) и `annotated_frames/` (разметка). PNG пишутся только при явном флаге; `max_frames` ограничивает запись.
+- `probe` получил `--record-dir`, `--save-frames`, `--save-annotated`; `LiveVisionSession.add_recorder()/remove_recorder()`; GUI — кнопки «Сохранить кадр», «Запись диагностики», флажок «Сохранять кадры (PNG)», «Экспорт диагностики», «Скопировать журнал», «Очистить журнал», строка метрик зрения.
+- `telemetry/export.py`: `export_diagnostics_bundle()` — JSON с окружением, локализованными ограничениями, статистикой, метриками, профилем и структурированным журналом.
+
+### 17.5 Журнал
+
+- `EngineEvent` получил `wall_time`; `Translator.journal_prefix()` выводит `[ЧЧ:ММ:СС]` и уровень `[ИНФО]`/`[ВНИМАНИЕ]`/`[ОШИБКА]`; `event_level()` относит `fault/error` к ошибкам, `collect_unconfirmed/waiting_for_focus/target_lost` и аварийную остановку — к предупреждениям. `EventJournal`/JSONL-формат и технические поля не изменены.
+
+### 17.6 Калибровка и оценка
+
+- `navigation/calibration.py`: `build_calibration_report()` проверяет маршруты в `fields.json` и наличие PNG-ориентиров в `assets/landmarks/`, перечисляет некалиброванные маршруты и конкретные материалы (разрешённый сервер, ориентиры, записи пеших/пушечных маршрутов, кадры сбора до/после, размеченный датасет). Новые поля по-прежнему добавляются через `config/data/fields.json`.
+- `vision/evaluation.py`: загрузка аннотаций JSON, one-to-one сопоставление по типу и IoU, TP/FP/FN, precision/recall/F1, per-class, false positives, missed, время обработки (mean/median/p95/FPS). `tools/evaluate_vision.py` и CLI `evaluate-vision` не меняют параметры распознавания, только измеряют выбранные.
+
+### 17.7 Проверки
+
+- Автотесты: 222 (187 исходных + 35 новых v0.2.2) на исходниках и в frozen-тест-раннере. Реальный ввод/MSS в тестах не используется: real-runtime проверяется с подменёнными адаптерами; pynput — через fake-объекты. Реальное практическое тестирование в Roblox остаётся за пользователем.

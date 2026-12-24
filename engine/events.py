@@ -34,15 +34,19 @@ class EngineEvent:
     data: dict[str, Any] = field(default_factory=dict)
     timestamp: float = 0.0
     state: str = ""
+    wall_time: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "kind": self.kind,
             "message": self.message,
             "data": self.data,
             "timestamp": self.timestamp,
             "state": self.state,
         }
+        if self.wall_time:
+            data["wall_time"] = self.wall_time
+        return data
 
 
 EventSink = Callable[[EngineEvent], None]

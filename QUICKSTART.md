@@ -36,17 +36,24 @@ chmod +x start.sh start.command
 ## Основные режимы
 
 - **Simulation** — безопасная проверка без Roblox и без ввода.
-- **Live Vision** — захват окна + OpenCV, найденные токены и предлагаемая цель; ввод НЕ отправляется.
-- **Replay** — проверка на сохранённых кадрах из папки.
-- **Real** — реальный ввод; только в разрешённой среде, после подтверждения и с окном игры в фокусе.
+- **Live Vision** — захват окна + OpenCV, найденные токены и предлагаемая цель; ввод НЕ отправляется. Показывает FPS захвата/OpenCV, время кадра, разрешение, шаблоны, порог, пропущенные кадры; можно сохранить кадр, записать диагностическую сессию (с PNG-кадрами по флажку) и экспортировать диагностику.
+- **Replay** — проверка на сохранённых кадрах из папки; также воспроизводит `replay_frames/` из записанной диагностической сессии.
+- **Real** — реальный ввод; только в разрешённой среде. Нажмите «Проверить готовность»: панель покажет конкретные причины, мешающие запуску (подтверждение правил, профиль/маршрут, окно, область захвата, фокус, pynput). Диагностика контроллера (вперёд/назад/влево/вправо/стоп/камера/последовательность) работает отдельно от полного цикла и не выдаёт отправку команды за подтверждённое перемещение.
 
 ## Полезные команды
 
 ```powershell
-python -m pytest -q          # тесты
+python -m pytest -q          # 222 теста
 python -m engine.cli catalog # список полей и шаблонов
 python -m engine.cli probe --window-title "Roblox" --duration 15 --snapshot logs\probe.png
+python -m engine.cli probe --window-title "Roblox" --duration 15 --record-dir logs\diag_session --save-frames
+python -m engine.cli controller-diagnostic --action forward --hold-ms 300
+python -m engine.cli controller-diagnostic --action sequence --sequence forward,back,left,right
+python -m engine.cli calibrate-routes
+python -m engine.cli evaluate-vision --dataset dataset\labels.json --output logs\eval.json
 python -m engine.cli run --mode real --allow-real-input --window-title "Roblox" --duration 8
 ```
 
-Реальные маршруты, клавиши и механика сбора в игре не подтверждены — подробности и ограничения в `README.md`.
+Диагностическая сессия (`logs\diag_session` или `logs\diagnostics\session_*`) содержит `session.json`, `detections.jsonl`, `events.jsonl`, `journal.jsonl`; при сохранении кадров — `replay_frames\` (для Replay) и `annotated_frames\`.
+
+Реальные маршруты, клавиши и механика сбора в игре не подтверждены; сбор по умолчанию — иллюстративный `pointer_click`, альтернативный режим `proximity` (без клика) требует проверки. Подробности и ограничения в `README.md`.

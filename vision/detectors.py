@@ -72,6 +72,14 @@ class TemplateTokenDetector:
             scales=scales,
         )
 
+    @property
+    def template_count(self) -> int:
+        return len(self._matcher.labels)
+
+    @property
+    def threshold(self) -> float:
+        return float(self._matcher.threshold)
+
     def detect(self, frame: Frame) -> list[Observation]:
         timestamp = float(frame.timestamp) if frame.timestamp is not None else time.monotonic()
         matches = self._matcher.match(frame.image)
@@ -81,6 +89,7 @@ class TemplateTokenDetector:
                 bbox=match.bbox,
                 confidence=match.confidence,
                 observed_at=timestamp,
+                scale=match.scale,
             )
             for match in matches
         ]

@@ -1,5 +1,12 @@
 """Navigation package: route choice, route execution, target approach."""
 
+from .calibration import (
+    build_calibration_report,
+    field_calibration_status,
+    format_calibration_report,
+    required_calibration_materials,
+    route_calibration_status,
+)
 from .errors import (
     NavigationError,
     OrientationLostError,
@@ -18,5 +25,10 @@ __all__ = [
     "RouteUnavailableError",
     "StuckError",
     "TargetNavigator",
+    "build_calibration_report",
+    "field_calibration_status",
+    "format_calibration_report",
+    "required_calibration_materials",
+    "route_calibration_status",
     "select_route",
 ]

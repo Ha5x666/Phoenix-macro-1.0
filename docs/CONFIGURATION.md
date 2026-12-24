@@ -166,3 +166,18 @@
 
 - `logs/journal.jsonl` — события движка: `state_changed`, `route_selected`, `navigation_started/arrived`, `targets_observed`, `target_selected/switched/lost`, `collect_attempt`, `collect_confirmed/unconfirmed`, `paused`, `resumed`, `stopped`, `fault`, `error`. Каждая запись содержит `wall_time`, монотонный `timestamp`, `kind`, `state`, `message`, `data`.
 - `logs/phoenix.log` — текстовый лог с ротацией (2 МБ × 3 файла), если не указан `--no-log-file`.
+
+## 7. Механика сбора и новые команды v0.2.2
+
+- В профиле появилась секция `"collection": {"mechanic": "pointer_click" | "proximity"}`:
+  - `pointer_click` (по умолчанию, совместимость со старыми профилями) — иллюстративный клик левой кнопкой после приближения курсора;
+  - `proximity` — без клика, для проверки механики сбора физическим приближением.
+  В обоих случаях подтверждение сбора требует исчезновения цели и изменения сцены вне bbox; параметры `verification.min_scene_change`, `targeting.max_collect_attempts`, `targeting.retry_cooldown_ms` сохраняются.
+- Новые команды CLI:
+  - `controller-diagnostic --mode simulate|real --action forward|back|left|right|stop|camera_left|camera_right|sequence [--sequence forward,back,...] [--hold-ms N] [--allow-real-input --window-title TITLE]`;
+  - `probe ... --record-dir DIR [--save-frames] [--save-annotated]` — диагностическая сессия: `session.json`, `detections.jsonl`, `events.jsonl`, `journal.jsonl`, опционально `replay_frames/` (для `replay --frames`) и `annotated_frames/`;
+  - `calibrate-routes [--json] [--output FILE]` — статус маршрутов и список материалов для калибровки без выдуманных координат;
+  - `evaluate-vision --dataset FILE [--profile ...] [--threshold ...] [--scales ...] [--iou ...] [--output FILE]` — precision/recall/F1/FP/FN и производительность на размеченных кадрах;
+  - `gui --language ru_RU|en_US` (без изменений) и `--mode live_vision|real|...`.
+- Формат датасета для оценки: `{"images": [{"file": "frame.png", "objects": [{"token_type": "blue_bomb", "bbox": [x, y, w, h]}]}]}`; пути относительно JSON-файла.
+- `export_diagnostics_bundle()` (`telemetry/export.py`) и кнопка «Экспорт диагностики» сохраняют JSON с окружением, ограничениями, статистикой, метриками зрения и структурированным журналом.

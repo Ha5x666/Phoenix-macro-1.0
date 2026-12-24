@@ -14,6 +14,7 @@ from typing import Any, Mapping, Sequence
 SCHEMA_VERSION = 1
 ROUTE_METHODS = ("walk", "cannon")
 ROUTE_ACTIONS = ("tap", "hold", "wait", "click")
+COLLECTION_MECHANICS = ("pointer_click", "proximity")
 
 
 class ConfigError(ValueError):
@@ -297,6 +298,7 @@ class Profile:
     detection_scales: list[float] = field(default_factory=lambda: [0.75, 1.0])
     collect_action_ms: int = 120
     verify_min_scene_change: float = 0.015
+    collection_mechanic: str = "pointer_click"
     max_collect_attempts: int = 2
     retry_cooldown_ms: int = 1000
     targeting_timeout_ms: int = 4000
@@ -327,6 +329,9 @@ class Profile:
             "verification": {
                 "min_scene_change": self.verify_min_scene_change,
             },
+            "collection": {
+                "mechanic": self.collection_mechanic,
+            },
         }
 
     @classmethod
@@ -348,6 +353,8 @@ class Profile:
         targeting = _require_mapping(targeting, "profile.targeting")
         verification = data.get("verification", {})
         verification = _require_mapping(verification, "profile.verification")
+        collection = data.get("collection", {})
+        collection = _require_mapping(collection, "profile.collection")
 
         raw_scales = detection.get("scales", [0.75, 1.0])
         if not isinstance(raw_scales, list) or not raw_scales:
@@ -399,6 +406,9 @@ class Profile:
                 minimum=0.0,
                 maximum=1.0,
             ),
+            collection_mechanic=_require_str(
+                collection.get("mechanic", "pointer_click"), "collection.mechanic"
+            ),
         )
 
     def copy(self) -> "Profile":
@@ -445,6 +455,7 @@ def normalize_profile(profile: Profile, catalog: Any) -> Profile:
         detection_scales=list(profile.detection_scales),
         collect_action_ms=profile.collect_action_ms,
         verify_min_scene_change=profile.verify_min_scene_change,
+        collection_mechanic=profile.collection_mechanic,
         max_collect_attempts=profile.max_collect_attempts,
         retry_cooldown_ms=profile.retry_cooldown_ms,
         targeting_timeout_ms=profile.targeting_timeout_ms,
@@ -485,6 +496,8 @@ def validate_profile(profile: Profile, catalog: Any | None = None) -> Profile:
         _require_number(scale, "detection_scales[]", minimum=0.05, maximum=4.0)
     _require_int(profile.collect_action_ms, "collect_action_ms", minimum=0)
     _require_number(profile.verify_min_scene_change, "verify_min_scene_change", minimum=0.0, maximum=1.0)
+    if not isinstance(profile.collection_mechanic, str) or profile.collection_mechanic not in COLLECTION_MECHANICS:
+        raise ConfigError(f"collection_mechanic must be one of {COLLECTION_MECHANICS}")
     _require_int(profile.max_collect_attempts, "max_collect_attempts", minimum=1)
     _require_int(profile.retry_cooldown_ms, "retry_cooldown_ms", minimum=0)
     _require_int(profile.targeting_timeout_ms, "targeting_timeout_ms", minimum=1)

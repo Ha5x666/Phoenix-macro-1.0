@@ -137,3 +137,15 @@ python -m engine.cli replay --frames D:\frames\session1 --duration 20 --verbose 
 - Реальный MSS-захват экрана (используется fake backend); на Windows/macOS требуется отдельная проверка разрешений.
 - macOS/Linux-специфичные адаптеры (PyObjC/xdotool) — не запускались в этой среде.
 - PyInstaller-сборку на macOS/Linux; для Windows spec подготовлен (см. README).
+
+## 8. Тестирование v0.2.2
+
+- Автотесты: `python -m pytest -q` → **222 passed**; frozen `dist\phoenix-tests.exe -q` → **222 passed**. Новые наборы:
+  - `tests/test_v022_backend.py` — preflight-проверки Real, real runtime с подменёнными адаптерами (потеря фокуса/освобождение клавиш, закрытие захвата при ошибке контроллера), диагностика контроллера и движения, механика сбора `pointer_click`/`proximity`, регрессия приоритета в `collect_confirmed/unconfirmed`, метрики зрения и `scale`, `DiagnosticRecorder`/`probe --record-dir`, экспорт диагностики, калибровка маршрутов, оценка precision/recall/F1, уровни/время журнала.
+  - `tests/test_v022_cli.py` — `controller-diagnostic` (симуляция, запрет real без подтверждения/фокуса), `calibrate-routes`, `evaluate-vision`, новые опции `probe`.
+  - `tests/test_v022_gui.py` — панель готовности Real (блокировка/разрешение/локализация), кнопки диагностики контроллера с освобождением клавиш, метрики зрения в Live Vision (включая bbox/масштаб в списке объектов), сохранение кадра, запись диагностической сессии с PNG и журналом, копирование/очистка журнала, экспорт диагностики, английские подписи.
+- Оценка на синтетическом размеченном кадре через `TemplateTokenDetector` даёт precision=recall=F1=1.0 (это проверка инструмента на синтетике, **не** измерение точности в Roblox).
+- Для реальных измерений нужен размеченный датасет реальных кадров: `python -m engine.cli evaluate-vision --dataset labels.json --output report.json` или `python tools/evaluate_vision.py --dataset labels.json`.
+- Проверка готовности маршрутов: `python -m engine.cli calibrate-routes --json` — показывает некалиброванные маршруты и список материалов (разрешённый сервер, PNG-ориентиры, записи маршрутов, кадры сбора, датасет).
+- Диагностическая сессия: `probe --record-dir DIR --save-frames` или GUI «Запись диагностики»; `replay --frames DIR\replay_frames` воспроизводит сохранённые кадры существующим режимом Replay.
+- Не проверено: реальный ввод в Roblox, реальные маршруты/клавиши/камера, механика сбора, точность на реальных кадрах, macOS/Linux. Подробный список материалов и ограничений — в отчёте версии и README.

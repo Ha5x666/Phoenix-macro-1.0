@@ -10,7 +10,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 
 from capture.errors import CaptureUnavailableError
 from capture.models import Frame
@@ -19,6 +19,8 @@ from config.catalog import Catalog
 from config.models import Profile, normalize_profile, validate_profile
 from gather.priorities import Candidate, TargetSelector, anchor_cost
 from vision.detectors import TemplateTokenDetector
+from vision.diagnostics import DiagnosticRecorder
+from vision.metrics import VisionMetricsTracker
 from vision.models import Observation, VisionError
 
 
@@ -32,6 +34,14 @@ class LiveVisionSnapshot:
     capture_ok: bool = True
     error: str | None = None
     error_code: str | None = None
+    # Performance diagnostics (capture vs OpenCV processing).
+    capture_fps: float = 0.0
+    process_fps: float = 0.0
+    process_ms: float = 0.0
+    missed_frames: int = 0
+    resolution: tuple[int, int] | None = None
+    template_count: int = 0
+    threshold: float = 0.0
 
 
 class LiveVisionSession:
@@ -49,6 +59,7 @@ class LiveVisionSession:
         clock: Callable[[], float] = time.monotonic,
         on_snapshot: Callable[[LiveVisionSnapshot], None] | None = None,
         on_error: Callable[[str, str], None] | None = None,
+        metrics_clock: Callable[[], float] | None = None,
     ) -> None:
         if frame_interval_s <= 0:
             raise ValueError("frame_interval_s must be positive")
@@ -60,6 +71,7 @@ class LiveVisionSession:
         self._on_snapshot = on_snapshot
         self._on_error = on_error
         self.last_error_code: str | None = None
+        self._perf_clock = time.perf_counter
         self._owns_capture = capture is None
         self.capture: CaptureSource = capture or MSSScreenCapture(region=self.region)
         self.detector = detector or TemplateTokenDetector.from_catalog(
@@ -67,6 +79,17 @@ class LiveVisionSession:
             confidence_threshold=self.profile.confidence_threshold,
             scales=tuple(self.profile.detection_scales),
         )
+        template_count = getattr(self.detector, "template_count", None)
+        if template_count is None:
+            template_count = len(self.catalog.token_order)
+        self.metrics = VisionMetricsTracker(
+            threshold=self.profile.confidence_threshold,
+            template_count=int(template_count),
+            clock=metrics_clock or clock,
+        )
+        self._recorder_lock = threading.RLock()
+        self._recorders: list[DiagnosticRecorder] = []
+        self.last_metrics = self.metrics.snapshot()
         self.selector = TargetSelector(
             self.profile.tokens,
             confidence_threshold=self.profile.confidence_threshold,
@@ -109,9 +132,23 @@ class LiveVisionSession:
                 pass
         return snapshot
 
+    def add_recorder(self, recorder: DiagnosticRecorder | None) -> None:
+        """Attach an optional diagnostic recorder (thread-safe)."""
+        if recorder is None:
+            return
+        with self._recorder_lock:
+            if recorder not in self._recorders:
+                self._recorders.append(recorder)
+
+    def remove_recorder(self, recorder: DiagnosticRecorder | None) -> None:
+        with self._recorder_lock:
+            if recorder in self._recorders:
+                self._recorders.remove(recorder)
+
     def process_once(self, now: float | None = None) -> LiveVisionSnapshot:
         """Capture one frame, detect tokens and compute the proposed target."""
         now = float(self.clock() if now is None else now)
+        capture_started = self._perf_clock()
         try:
             if not self.capture.is_available():
                 return self._error_snapshot("capture_unavailable", "capture source is unavailable", now)
@@ -122,8 +159,10 @@ class LiveVisionSession:
             return self._error_snapshot("capture_unavailable", str(exc), now)
         except Exception as exc:
             return self._error_snapshot("capture_error", f"capture failed: {exc}", now)
+        capture_s = self._perf_clock() - capture_started
 
         frame.timestamp = now
+        vision_started = self._perf_clock()
         try:
             observations = list(self.detector.detect(frame))
             for item in observations:
@@ -132,6 +171,21 @@ class LiveVisionSession:
             observations.sort(key=lambda obs: (-obs.confidence, obs.token_type, obs.bbox))
         except Exception as exc:
             return self._error_snapshot("vision_error", f"detector failed: {exc}", now)
+        process_s = self._perf_clock() - vision_started
+        template_count = getattr(self.detector, "template_count", self.metrics.snapshot().template_count)
+        self.metrics.configure(
+            threshold=self.profile.confidence_threshold,
+            template_count=int(template_count if template_count is not None else 0),
+        )
+        metrics = self.metrics.record(
+            capture_s=capture_s,
+            process_s=process_s,
+            resolution=(frame.width, frame.height),
+            detected_count=len(observations),
+            now=now,
+            interval_s=self.frame_interval_s,
+        )
+        self.last_metrics = metrics
 
         cost_fn = anchor_cost(frame.width / 2.0, frame.height / 2.0)
         selection = self.selector.select(observations, now, cost_fn, current=None)
@@ -143,10 +197,31 @@ class LiveVisionSession:
             proposed=selection.target,
             frame_index=self._frame_index,
             capture_ok=True,
+            capture_fps=metrics.capture_fps,
+            process_fps=metrics.process_fps,
+            process_ms=metrics.process_ms,
+            missed_frames=metrics.missed_frames,
+            resolution=metrics.resolution,
+            template_count=metrics.template_count,
+            threshold=metrics.threshold,
         )
         self.last_snapshot = snapshot
         self.last_error = None
         self.last_error_code = None
+        with self._recorder_lock:
+            recorders = list(self._recorders)
+        for recorder in recorders:
+            try:
+                recorder.record_frame(
+                    frame_index=snapshot.frame_index,
+                    frame=frame,
+                    observations=observations,
+                    proposed=selection.target,
+                    timestamp=now,
+                    metrics=metrics,
+                )
+            except Exception:
+                pass
         if self._on_snapshot is not None:
             try:
                 self._on_snapshot(snapshot)

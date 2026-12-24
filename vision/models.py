@@ -22,6 +22,7 @@ class Observation:
     bbox: tuple[int, int, int, int]  # x, y, width, height
     confidence: float
     observed_at: float
+    scale: float = 1.0  # template scale that produced the best match
 
     def __post_init__(self) -> None:
         x, y, width, height = self.bbox
@@ -29,6 +30,9 @@ class Observation:
             raise ValueError("observation bbox must have positive size")
         if x < 0 or y < 0:
             raise ValueError("observation bbox origin must be non-negative")
+        scale = float(self.scale)
+        if scale <= 0 or not (scale < float("inf")):
+            raise ValueError("observation scale must be a positive finite number")
 
     @property
     def center(self) -> tuple[float, float]:
@@ -46,6 +50,7 @@ class Observation:
             "center": [round(self.center[0], 1), round(self.center[1], 1)],
             "confidence": round(float(self.confidence), 4),
             "observed_at": round(float(self.observed_at), 4),
+            "scale": round(float(self.scale), 4),
         }
 
 
@@ -68,3 +73,12 @@ class RawMatch:
     label: str
     bbox: tuple[int, int, int, int]
     confidence: float
+    scale: float = 1.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "label": self.label,
+            "bbox": list(self.bbox),
+            "confidence": round(float(self.confidence), 4),
+            "scale": round(float(self.scale), 4),
+        }

@@ -1,18 +1,38 @@
 """Controller package: abstract interface, simulated and pynput backends."""
 
 from .base import Controller, ControllerError
+from .diagnostics import (
+    DIAGNOSTIC_ACTIONS,
+    ControllerDiagnostics,
+    DiagnosticResult,
+)
+from .movement import (
+    CAMERA_KEYS,
+    DIRECTION_KEYS,
+    FrameProgressFeedback,
+    MovementFeedbackResult,
+    MovementSupervisor,
+)
 from .simulated import ControlAction, SimulatedController
 
 __all__ = [
+    "CAMERA_KEYS",
+    "DIAGNOSTIC_ACTIONS",
     "ControlAction",
     "Controller",
+    "ControllerDiagnostics",
     "ControllerError",
+    "DIRECTION_KEYS",
+    "DiagnosticResult",
+    "FrameProgressFeedback",
+    "MovementFeedbackResult",
+    "MovementSupervisor",
     "PynputController",
     "SimulatedController",
 ]
 
 
-def __getattr__(name: str):  # lazy import so pynput is only loaded when requested
+def __getattr__(name: str):
     if name == "PynputController":
         from .pynput_controller import PynputController
 

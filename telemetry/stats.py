@@ -41,7 +41,10 @@ class SessionStats:
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             data = dict(self._values)
+        data["confirmed_results"] = data["confirmed_collections"]
         data["unconfirmed_results"] = data["unconfirmed_collections"]
+        # Failed attempts are attempts whose result could not be confirmed.
+        data["failed_collect_attempts"] = data["unconfirmed_collections"]
         return data
 
 

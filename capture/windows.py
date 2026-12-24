@@ -62,7 +62,11 @@ def _list_windows_win32(min_width: int, min_height: int) -> list[WindowInfo]:
             if not title:
                 return True
             rect = wintypes.RECT()
-            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            origin = wintypes.POINT()
+            handle = wintypes.HWND(hwnd)
+            if (user32.IsIconic(handle)
+                    or not user32.GetClientRect(handle, ctypes.byref(rect))
+                    or not user32.ClientToScreen(handle, ctypes.byref(origin))):
                 return True
             width = int(rect.right - rect.left)
             height = int(rect.bottom - rect.top)
@@ -74,8 +78,8 @@ def _list_windows_win32(min_width: int, min_height: int) -> list[WindowInfo]:
                 WindowInfo(
                     title=title,
                     hwnd=int(hwnd or 0),
-                    left=int(rect.left),
-                    top=int(rect.top),
+                    left=int(origin.x),
+                    top=int(origin.y),
                     width=width,
                     height=height,
                 )
@@ -145,3 +149,22 @@ def format_region(region: tuple[int, int, int, int]) -> str:
 
 
 __all__ = ["WindowInfo", "format_region", "list_windows"]
+
+
+def current_window(hwnd: int, title: str) -> WindowInfo:
+    """Resolve the same visible window again, never another matching title."""
+    for info in list_windows(min_width=1, min_height=1):
+        if info.hwnd == hwnd and info.title == title:
+            return info
+    raise RuntimeError(f"Window closed, minimized or renamed: {title} (id={hwnd})")
+
+
+def foreground_matches(hwnd: int) -> bool:
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    foreground = ctypes.windll.user32.GetForegroundWindow
+    foreground.restype = wintypes.HWND
+    return foreground() == hwnd

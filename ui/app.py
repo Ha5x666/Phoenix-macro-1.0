@@ -42,7 +42,11 @@ def _write_crash_log(log_dir: Path, text: str) -> Path | None:
 def _default_live_vision_factory(catalog: Catalog, profile: Profile, options: RuntimeOptions, on_snapshot, on_error):
     from engine.live_vision import LiveVisionSession
 
+    from capture import MSSScreenCapture
+    if options.target_window is None:
+        raise ConfigError(f"Select a visible window / Выберите видимое окно: {options.window_title or '—'}")
     return LiveVisionSession(
+        capture=MSSScreenCapture(window=options.target_window),
         catalog=catalog,
         profile=profile,
         region=options.region,

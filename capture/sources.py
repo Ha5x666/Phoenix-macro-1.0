@@ -12,7 +12,7 @@ import numpy as np
 
 from vision.image_io import imread
 
-from .errors import CaptureUnavailableError
+from .errors import CaptureUnavailableError, WaitingForWindow
 from .models import Frame
 
 
@@ -57,13 +57,19 @@ class MSSScreenCapture:
     :class:`CaptureUnavailableError` so the engine performs a safe stop.
     """
 
-    def __init__(self, region: Any = None, monitor: int = 1) -> None:
+    def __init__(self, region: Any = None, monitor: int = 1, *, window=None) -> None:
         self.region = normalize_region(region)
         self.monitor = int(monitor)
+        self.window = window
+        self.waiting_for_focus = False
+        self.last_error = ""
+        self._owner = None
         self._sct: Any = None
         self._lock = threading.RLock()
 
     def _ensure(self) -> Any:
+        if self._sct is not None and self._owner not in (None, threading.get_ident()):
+            self.close()
         if self._sct is not None:
             return self._sct
         try:
@@ -72,6 +78,7 @@ class MSSScreenCapture:
             raise CaptureUnavailableError(f"MSS is not available: {exc}") from exc
         try:
             self._sct = mss.mss()
+            self._owner = threading.get_ident()
         except Exception as exc:
             raise CaptureUnavailableError(f"cannot initialise screen capture: {exc}") from exc
         return self._sct
@@ -80,20 +87,27 @@ class MSSScreenCapture:
         with self._lock:
             try:
                 sct = self._ensure()
-                if self.region is not None:
+                if self.window is not None or self.region is not None:
                     return True
                 monitors = sct.monitors
                 return 0 < self.monitor < len(monitors)
-            except CaptureUnavailableError:
-                return False
-            except Exception:
+            except Exception as exc:
+                self.last_error = str(exc)
                 return False
 
     def grab(self) -> Frame:
         with self._lock:
             try:
                 sct = self._ensure()
-                if self.region is not None:
+                if self.window is not None:
+                    from .windows import current_window
+                    target = current_window(self.window.hwnd, self.window.title)
+                    from .windows import foreground_matches
+                    self.waiting_for_focus = not foreground_matches(target.hwnd)
+                    if self.waiting_for_focus:
+                        raise WaitingForWindow(target.title)
+                    monitor = normalize_region(target.region)
+                elif self.region is not None:
                     monitor = self.region
                 else:
                     if not (0 < self.monitor < len(sct.monitors)):
@@ -103,6 +117,14 @@ class MSSScreenCapture:
                 raw = np.asarray(shot, dtype=np.uint8)
                 if raw.ndim != 3 or raw.shape[2] < 3 or raw.size == 0:
                     raise CaptureUnavailableError("screen capture returned an invalid frame")
+                if self.window is not None:
+                    if raw.shape[:2] != (target.height, target.width):
+                        raise CaptureUnavailableError("Window capture size mismatch")
+                    if not foreground_matches(target.hwnd):
+                        self.waiting_for_focus = True
+                        raise WaitingForWindow(target.title)
+                    if current_window(target.hwnd, target.title).region != target.region:
+                        raise CaptureUnavailableError("Window moved during capture")
                 # MSS raw pixels are BGRA; the first three channels are BGR.
                 image = np.ascontiguousarray(raw[:, :, :3])
                 return Frame(
@@ -110,8 +132,12 @@ class MSSScreenCapture:
                     timestamp=time.monotonic(),
                     origin=(int(monitor.get("left", 0)), int(monitor.get("top", 0))),
                     source="mss",
+                    metadata={"captured_at": time.time(), **(
+                        {"window": self.window.title, "hwnd": self.window.hwnd}
+                        if self.window else {}
+                    )},
                 )
-            except CaptureUnavailableError:
+            except (CaptureUnavailableError, WaitingForWindow):
                 raise
             except Exception as exc:
                 raise CaptureUnavailableError(f"screen capture failed: {exc}") from exc

@@ -169,6 +169,7 @@ class Engine:
         self._verifier: FrameChangeVerifier | None = None
         self._nav_session: RouteNavigator | None = None
         self._target_navigator: TargetNavigator | None = None
+        self.preview_snapshot = (None, [], [])
         self._last_frame: Frame | None = None
         self._last_observations: list[Observation] = []
         self._target: Candidate | None = None
@@ -400,6 +401,7 @@ class Engine:
             self._focus_grace_until = now + self._focus_grace_s
             self._focus_ever_acquired = False
             self._focus_wait_reported = False
+            self.preview_snapshot = (None, [], [])
             self._last_frame = None
             self._last_observations = []
             self._last_target_change_at = -math.inf
@@ -780,6 +782,10 @@ class Engine:
                     interval_s=self._tick_interval_s,
                 )
                 self._last_observations = observations
+                # Publish a single frame and its own detections to Qt.
+                detected = state in (SessionState.FARMING, SessionState.TARGETING, SessionState.VERIFYING)
+                lost = list(getattr(self._detector, "lost_observations", ()) or []) if detected else []
+                self.preview_snapshot = (frame, list(observations) if detected else [], lost)
                 now = completed_at
 
                 if state == SessionState.NAVIGATING:

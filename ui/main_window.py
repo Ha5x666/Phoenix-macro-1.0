@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -90,8 +91,8 @@ class _GuiBridge(QObject):
     """Marshals worker-thread callbacks into the Qt GUI thread."""
 
     engine_event = Signal(object)
-    live_snapshot = Signal(object)
-    live_error = Signal(str, str)
+    live_snapshot = Signal(object, object)
+    live_error = Signal(object, str, str)
 
 
 class MainWindow(QMainWindow):
@@ -173,13 +174,14 @@ class MainWindow(QMainWindow):
         self._annotation_session: AnnotationSession | None = None
         self._annotation_frame: Any = None
         self._pending_manual_token: str | None = None
-        self._overlay_warning_logged = False
+        self._overlay_error = ""
         self._updating_filter_combo = False
 
         self._bridge = _GuiBridge(self)
         self._bridge.engine_event.connect(self._on_engine_event)
-        self._bridge.live_snapshot.connect(self._on_live_snapshot)
-        self._bridge.live_error.connect(self._on_live_error)
+        self._live_token = None
+        self._bridge.live_snapshot.connect(self._receive_snapshot)
+        self._bridge.live_error.connect(self._receive_error)
 
         self.setMinimumSize(1120, 720)
         self.resize(1240, 820)
@@ -204,13 +206,15 @@ class MainWindow(QMainWindow):
         self._preview_timer = QTimer(self)
         self._preview_timer.setInterval(200)
         self._preview_timer.timeout.connect(self._tick_preview)
+        self._preview_timer.timeout.connect(self._update_overlay_status)
+        self._preview_timer.timeout.connect(self._update_capture_wait)
         self._preview_timer.start()
 
     # ------------------------------------------------------------------ construction
     def _build_ui(self) -> None:
         root = QWidget(self)
         self.setCentralWidget(root)
-        outer = QHBoxLayout(root)
+        outer = QVBoxLayout(root)
         splitter = QSplitter(Qt.Orientation.Horizontal, root)
         outer.addWidget(splitter)
 
@@ -406,6 +410,7 @@ class MainWindow(QMainWindow):
         self.actions_widget = QWidget(right)
         buttons = QHBoxLayout(self.actions_widget)
         buttons.setContentsMargins(0, 0, 0, 0)
+        self.live_vision_button = QPushButton(self.actions_widget)
         self.start_button = QPushButton(self.actions_widget)
         self.pause_button = QPushButton(self.actions_widget)
         self.resume_button = QPushButton(self.actions_widget)
@@ -413,6 +418,7 @@ class MainWindow(QMainWindow):
         self.emergency_button = QPushButton(self.actions_widget)
         self.emergency_button.setStyleSheet("QPushButton { color: #b00020; font-weight: bold; }")
         for button in (
+            self.live_vision_button,
             self.start_button,
             self.pause_button,
             self.resume_button,
@@ -482,9 +488,12 @@ class MainWindow(QMainWindow):
         self.preview_label = PreviewLabel(self.preview_group)
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_label.setMinimumSize(480, 300)
-        self.preview_label.setMaximumHeight(520)
         self.preview_label.setStyleSheet("background-color: #111; color: #bbb;")
-        preview_layout.addWidget(self.preview_label)
+        self.source_label = QLabel(self.preview_group)
+        self.source_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.source_label.setWordWrap(True)
+        preview_layout.addWidget(self.source_label)
+        preview_layout.addWidget(self.preview_label, 1)
         right_layout.addWidget(self.preview_group)
 
         self.objects_group = QGroupBox(right)
@@ -617,11 +626,19 @@ class MainWindow(QMainWindow):
         overview_layout.addStretch(1)
 
         self.vision_tab = QWidget(self.tabs)
-        vision_layout = QVBoxLayout(self.vision_tab)
-        vision_layout.addWidget(self.cv_settings_group)
-        vision_layout.addWidget(self.preview_group)
-        vision_layout.addWidget(self.objects_group)
-        vision_layout.addWidget(self.annotation_group)
+        vision_layout = QHBoxLayout(self.vision_tab)
+        vision_layout.addWidget(self.preview_group, 1)
+        vision_settings = QScrollArea(self.vision_tab)
+        vision_settings.setWidgetResizable(True)
+        vision_settings.setMinimumWidth(350)
+        vision_settings.setMaximumWidth(440)
+        settings = QWidget()
+        settings_layout = QVBoxLayout(settings)
+        settings_layout.addWidget(self.cv_settings_group)
+        settings_layout.addWidget(self.objects_group, 1)
+        settings_layout.addWidget(self.annotation_group)
+        vision_settings.setWidget(settings)
+        vision_layout.addWidget(vision_settings)
 
         self.control_tab = QWidget(self.tabs)
         control_layout = QVBoxLayout(self.control_tab)
@@ -645,6 +662,7 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex(0)
 
     def _connect_dynamic_signals(self) -> None:
+        self.live_vision_button.clicked.connect(self._start_live_from_toolbar)
         self.start_button.clicked.connect(self._start_clicked)
         self.pause_button.clicked.connect(self._pause_clicked)
         self.resume_button.clicked.connect(self._resume_clicked)
@@ -880,6 +898,7 @@ class MainWindow(QMainWindow):
         self.language_combo.blockSignals(False)
         self._updating_language_combo = False
 
+        self.live_vision_button.setText(loc.t("button.start_live_vision"))
         self.start_button.setText(loc.t("button.start"))
         self.pause_button.setText(loc.t("button.pause"))
         self.resume_button.setText(loc.t("button.resume"))
@@ -989,7 +1008,9 @@ class MainWindow(QMainWindow):
         titles: list[str] = []
         for info in windows:
             title = info.title.strip()
-            if title and title not in self._windows_by_title:
+            if title in self._windows_by_title:
+                title = f"{title} [#{info.hwnd}]"
+            if title:
                 self._windows_by_title[title] = info
                 titles.append(title)
         self.window_combo.blockSignals(True)
@@ -1237,6 +1258,7 @@ class MainWindow(QMainWindow):
         previous_mode = self._mode
         self._mode = mode
         if previous_mode != mode:
+            self._clear_preview()
             self._dispose_controller_diag(reset_label=True)
         if (
             previous_mode != mode
@@ -1370,7 +1392,7 @@ class MainWindow(QMainWindow):
     def _build_runtime_options(
         self, mode: str, *, start_at_field: bool = False, single_target: bool = False
     ) -> RuntimeOptions:
-        region = self._resolve_region()
+        region = self._resolve_region() if mode in ("real", "live_vision") else None
         frames_dir = self.frames_edit.text().strip() or None
         window_title = self.window_combo.currentText().strip() or None
         allow_real = self.real_consent_check.isChecked()
@@ -1381,7 +1403,14 @@ class MainWindow(QMainWindow):
                 raise ConfigError(self.loc.t("error.real_consent_required"))
             if not window_title:
                 raise ConfigError(self.loc.t("error.real_window_title_required"))
+        target = self._windows_by_title.get(window_title)
+        if target and mode in ("real", "live_vision"):
+            window_title = target.title
+        if mode == "live_vision" and target:
+            region = target.region
+            self.region_edit.setText(format_region(region))
         return RuntimeOptions(
+            target_window=target if mode == "live_vision" or (mode == "real" and target and region == target.region) else None,
             mode=mode,
             frames_dir=frames_dir,
             region=region,
@@ -1402,7 +1431,33 @@ class MainWindow(QMainWindow):
         code, detail = self._live_error
         return self.loc.live_error_text(code, detail)
 
+    def _clear_preview(self) -> None:
+        self._hide_overlay_window()
+        self._overlay_error = ""
+        self._preview_frame = self._live_snapshot = None
+        self._preview_proposed = None
+        self._preview_observations = []
+        self._preview_lost = []
+        self._display_observations = []
+        self._objects_list_clear()
+        self.source_label.clear()
+        self.preview_label.clear()
+
+    def _start_live_from_toolbar(self) -> None:
+        if not self._config_controls_enabled():
+            return
+        self.mode_combo.setCurrentIndex(self.mode_combo.findData("live_vision"))
+        self._refresh_windows(populate_region=True)
+        if self.window_combo.currentText().strip() not in self._windows_by_title:
+            self.tabs.setCurrentWidget(self.farm_tab)
+            self.window_combo.setFocus()
+            self._show_error(self.loc.t("title.live_start_error"), self.loc.t("frame.select_window"))
+            return
+        self.tabs.setCurrentWidget(self.vision_tab)
+        self._start_live_vision()
+
     def _start_live_vision(self) -> None:
+        self._clear_preview()
         try:
             profile = self._profile_from_ui()
             options = self._build_runtime_options("live_vision")
@@ -1423,13 +1478,17 @@ class MainWindow(QMainWindow):
         self.preview_label.setPixmap(QPixmap())
         self.preview_label.setText(self.loc.t("preview.live_starting"))
         try:
+            token = self._live_token = object()
             session = self._live_vision_factory(
                 profile,
                 options,
-                self._bridge.live_snapshot.emit,
-                self._bridge.live_error.emit,
+                lambda snapshot: self._bridge.live_snapshot.emit(token, snapshot),
+                lambda code, detail="": self._bridge.live_error.emit(token, code, detail),
             )
         except Exception as exc:
+            self._live_token = None
+            self.preview_label.clear()
+            self.source_label.setText(str(exc))
             self._show_error(self.loc.t("title.live_start_error"), self.loc.runtime_error_message(exc))
             return
         self._live_session = session
@@ -1457,6 +1516,7 @@ class MainWindow(QMainWindow):
     def _stop_live(self, reason: str = "user_stop") -> None:
         session = self._live_session
         self._live_session = None
+        self._live_token = None
         self._hide_overlay_window()
         if session is not None:
             try:
@@ -1477,6 +1537,7 @@ class MainWindow(QMainWindow):
     def _dispose_live(self) -> None:
         session = self._live_session
         self._live_session = None
+        self._live_token = None
         self._hide_overlay_window()
         if session is not None:
             if self._diag_recorder is not None:
@@ -1493,11 +1554,23 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    def _receive_snapshot(self, token, snapshot):
+        if token is self._live_token:
+            self._on_live_snapshot(snapshot)
+
+    def _receive_error(self, token, code, detail):
+        if token is self._live_token:
+            self._on_live_error(code, detail)
+
     def _on_live_snapshot(self, snapshot: LiveVisionSnapshot) -> None:
         if self._closing:
             return
         if not snapshot.capture_ok:
             self._on_live_error(snapshot.error_code or "generic", snapshot.error or "")
+            return
+        if self._live_session is None or self._current_mode() != "live_vision":
+            return
+        if getattr(getattr(self._live_session, "capture", None), "waiting_for_focus", False):
             return
         self._live_snapshot = snapshot
         self._live_error = None
@@ -1541,6 +1614,9 @@ class MainWindow(QMainWindow):
         if not detail and code not in ("capture_unavailable", "capture_error", "vision_error", "generic"):
             detail = code
             code = "generic"
+        self._clear_preview()
+        self.source_label.setText(self.loc.live_error_text(code, detail))
+        self._live_token = None
         self._live_error = (code, detail)
         session = self._live_session
         self._live_session = None
@@ -1627,6 +1703,7 @@ class MainWindow(QMainWindow):
         self._dispose_controller_diag(reset_label=True)
         self._dispose_live()
         self._dispose_bundle()
+        self._clear_preview()
         self._start_pending = True
         self._backend_error = None
         self._waiting_focus = False
@@ -1766,6 +1843,7 @@ class MainWindow(QMainWindow):
         self._update_status()
         self._update_controls()
         if self.engine is not None and self.engine.state == SessionState.STOPPED and not self._start_pending:
+            self._hide_overlay_window()
             self._waiting_focus = False
 
     # ------------------------------------------------------------------ preview and object list
@@ -1822,11 +1900,9 @@ class MainWindow(QMainWindow):
     def _refresh_engine_preview(self) -> None:
         if self.engine is None:
             return
-        observations = self.engine.last_observations
-        frame = self.engine.last_frame
+        frame, observations, lost = self.engine.preview_snapshot
         if frame is None:
             return
-        lost = list(getattr(self.engine._detector, "lost_observations", ()) or []) if getattr(self.engine, "_detector", None) is not None else []
         self._update_preview(frame, observations, None, lost)
         self._set_objects(observations, None, lost)
         self._process_detection_events(list(observations), lost)
@@ -1839,18 +1915,27 @@ class MainWindow(QMainWindow):
             tuple((obs.token_type, obs.bbox, round(obs.confidence, 3)) for obs in observations),
         )
 
+    def _update_capture_wait(self):
+        session = self._live_session
+        if session is None:
+            return
+        capture = getattr(session, "capture", None)
+        if getattr(capture, "waiting_for_focus", False):
+            if self._preview_frame is not None:
+                self._clear_preview()
+            self.source_label.setText(self.loc.t("frame.focus", window=capture.window.title))
+            self.capture_state_label.setText(self.loc.t("overlay.waiting_frame"))
+
     def _tick_preview(self) -> None:
         if self._closing or self.engine is None or self._live_session is not None:
             return
-        frame = self.engine.last_frame
+        frame, observations, lost = self.engine.preview_snapshot
         if frame is None:
             return
-        observations = self.engine.last_observations
         key = self._frame_key(frame, observations)
         if key == self._last_preview_key:
             return
         self._last_preview_key = key
-        lost = list(getattr(self.engine._detector, "lost_observations", ()) or []) if getattr(self.engine, "_detector", None) is not None else []
         self._update_preview(frame, observations, None, lost)
         self._set_objects(observations, None, lost)
         self._process_detection_events(list(observations), lost)
@@ -1859,6 +1944,12 @@ class MainWindow(QMainWindow):
     def _update_preview(self, frame: Any, observations: list[Any], proposed: Any = None, lost: list[Any] | None = None) -> None:
         if frame is None:
             return
+        captured = time.time() - (time.monotonic() - frame.timestamp) if frame.timestamp is not None else time.time()
+        captured = frame.metadata.get("captured_at", captured)
+        self.source_label.setText(self.loc.t(
+            "frame.source", mode=self.loc.mode_title(self._current_mode()), source=frame.source,
+            window=frame.metadata.get("window", "—"), width=frame.width, height=frame.height,
+            stamp=time.strftime("%H:%M:%S", time.localtime(captured))))
         self._preview_frame = frame
         self._preview_observations = list(observations or [])
         self._preview_proposed = proposed
@@ -1893,7 +1984,9 @@ class MainWindow(QMainWindow):
                 )
             )
             self._update_overlay_window()
-        except Exception:
+        except Exception as exc:
+            self._hide_overlay_window()
+            self._overlay_error = str(exc)
             logger.exception("failed to update vision preview")
 
     # ------------------------------------------------------------------ status and controls
@@ -1917,7 +2010,7 @@ class MainWindow(QMainWindow):
             self.target_info_label.setText(loc.t("label.proposed_target", value=proposed_summary))
             if running and self._live_error is None:
                 self.status_label.setText(loc.t("status.live.running"))
-                self.capture_state_label.setText(loc.t("status.capture.active"))
+                self.capture_state_label.setText(loc.t("status.capture.active" if snapshot else "overlay.waiting_frame"))
                 self.backend_state_label.setText(loc.t("status.engine.live_running"))
                 self.stats_label.setText(
                     loc.t(
@@ -2004,6 +2097,7 @@ class MainWindow(QMainWindow):
     def _update_controls(self) -> None:
         mode = self._current_mode()
         config_enabled = self._config_controls_enabled()
+        self.live_vision_button.setEnabled(config_enabled)
         for widget in (
             self.profile_combo,
             self.mode_combo,
@@ -2020,6 +2114,7 @@ class MainWindow(QMainWindow):
         self.window_combo.setEnabled(window_enabled)
         self.refresh_windows_button.setEnabled(window_enabled)
         self.region_edit.setEnabled(window_enabled)
+        self.region_edit.setReadOnly(mode == "live_vision")
         replay_enabled = config_enabled and mode == "replay"
         self.frames_edit.setEnabled(replay_enabled)
         self.browse_frames_button.setEnabled(replay_enabled)
@@ -2376,19 +2471,26 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "overlay_status_label"):
             return
         support = overlay_support()
-        if not support.get("supported", False):
-            text = self.loc.t("overlay.unsupported", platform=support.get("platform", "?"))
-        elif self.overlay_check.isChecked():
-            text = self.loc.t("overlay.enabled")
-        else:
+        overlay = self._overlay_window
+        if not support["supported"]:
+            text = self.loc.t("overlay.unsupported", platform=support["platform"])
+        elif not self.overlay_check.isChecked():
             text = self.loc.t("overlay.disabled")
+        elif self._overlay_error:
+            text = self.loc.t("overlay.error", reason=self._overlay_error)
+        elif self._current_mode() not in ("live_vision", "real"):
+            text = self.loc.t("overlay.offline")
+        elif overlay and overlay.isVisible() and overlay.capture_excluded:
+            text = self.loc.t("overlay.active", count=len(overlay.items))
+        else:
+            text = self.loc.t("overlay.waiting")
         self.overlay_status_label.setText(text)
-        self.overlay_check.setEnabled(bool(support.get("supported", False)) and self._config_controls_enabled())
+        self.overlay_check.setEnabled(support["supported"])
 
     def _overlay_items(self) -> list[OverlayItem]:
         items: list[OverlayItem] = []
         loc = self.loc
-        for obs in list(self._display_observations):
+        for obs in self._preview_observations + self._preview_lost:
             status = str(getattr(obs, "status", "candidate") or "candidate")
             items.append(
                 OverlayItem(
@@ -2402,24 +2504,44 @@ class MainWindow(QMainWindow):
         return items
 
     def _update_overlay_window(self) -> None:
-        overlay = self._overlay_window
-        if overlay is None or not self.overlay_check.isChecked():
+        if not self.overlay_check.isChecked() or not overlay_support()["supported"]:
             return
+        from capture.windows import current_window, foreground_matches
+
         frame = self._preview_frame
-        if frame is None or not isinstance(self._preview_observations, list):
-            overlay.hide_overlay()
+        self._overlay_error = ""
+        mode = self._current_mode()
+        live = mode == "live_vision" and self._live_session is not None
+        real = (mode == "real" and self.engine is not None
+                and self.engine.state not in (SessionState.IDLE, SessionState.STOPPED, SessionState.PAUSED))
+        if frame is None or not (live or real):
+            self._hide_overlay_window()
             return
         try:
-            dpr = float(self.devicePixelRatioF() or 1.0)
-        except Exception:
-            dpr = 1.0
-        overlay.set_items(self._overlay_items())
-        overlay.set_geometry_from_frame((int(frame.origin[0]), int(frame.origin[1])), (int(frame.width), int(frame.height)), dpr)
-        if not overlay.isVisible():
-            shown = overlay.show_overlay()
-            if not shown and not self._overlay_warning_logged:
-                self._overlay_warning_logged = True
-                self._append_journal(self.loc.t("overlay.capture_exclusion_failed"), level="warning")
+            hwnd = frame.metadata.get("hwnd")
+            if frame.source != "mss" or not hwnd:
+                raise RuntimeError(self.loc.t("overlay.no_window"))
+            region = (*frame.origin, frame.width, frame.height)
+
+            def valid():
+                return (time.monotonic() - frame.timestamp < 2.0
+                        and foreground_matches(hwnd)
+                        and current_window(hwnd, frame.metadata["window"]).region == region)
+
+            if not valid():
+                self._hide_overlay_window()
+                return
+            if self._overlay_window is None:
+                self._overlay_window = OverlayWindow(self)
+            overlay = self._overlay_window
+            overlay.set_target(hwnd=hwnd, window_valid=valid)
+            overlay.set_geometry_from_frame(frame.origin, (frame.width, frame.height))
+            overlay.set_items(self._overlay_items())
+            if not overlay.isVisible() and not overlay.show_overlay() and valid():
+                raise RuntimeError(self.loc.t("overlay.capture_exclusion_failed"))
+        except Exception as exc:
+            self._hide_overlay_window()
+            self._overlay_error = str(exc)
         self._update_overlay_status()
 
     def _hide_overlay_window(self) -> None:
@@ -2440,24 +2562,13 @@ class MainWindow(QMainWindow):
             self._append_journal(self.loc.t("overlay.unsupported", platform=support.get("platform", "?")), level="warning")
             self._update_overlay_status()
             return
+        self._overlay_error = ""
         if checked:
-            if self._overlay_window is None:
-                self._overlay_window = OverlayWindow(self)
-                title = self.window_combo.currentText().strip() or None
-                focus_monitor = None
-                if title:
-                    try:
-                        focus_monitor = create_focus_monitor(title)
-                    except Exception:
-                        focus_monitor = None
-                self._overlay_window.set_target(focus_monitor=focus_monitor)
-            self._overlay_warning_logged = False
             self._update_overlay_window()
         else:
             self._hide_overlay_window()
         self._update_overlay_status()
 
-    # ------------------------------------------------------------------ annotation dataset
     def _annotation_session_obj(self) -> AnnotationSession:
         if self._annotation_session is None:
             self._annotation_session = AnnotationSession(default_diagnostics_dir() / "dataset")

@@ -1,12 +1,7 @@
 """Transparent click-through overlay window with screen/DPI coordinate mapping.
 
-The overlay is a normal top-level Qt window (no injection/modification of the
-game).  On Windows it attempts ``SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)``
-so the overlay itself is not captured into the analysed frame; if that is not
-supported the overlay refuses to show and the built-in annotated preview remains
-the guaranteed fallback.  On macOS the same Qt widget architecture is kept;
-input transparency / capture exclusion capabilities differ by OS and are
-reported by :func:`overlay_support`.
+Windows placement uses physical client coordinates. The window stays hidden
+until the OS confirms capture exclusion. Other platforms use the Qt preview.
 """
 
 from __future__ import annotations
@@ -80,10 +75,8 @@ def frame_rect_to_overlay(
 
 
 def overlay_support() -> dict[str, Any]:
-    if sys.platform == "win32":
+    if sys.platform == "win32" and sys.getwindowsversion().build >= 19041:
         return {"platform": "win32", "supported": True, "capture_exclusion": "WDA_EXCLUDEFROMCAPTURE"}
-    if sys.platform == "darwin":
-        return {"platform": "darwin", "supported": True, "capture_exclusion": "qt-architecture-only"}
     return {"platform": sys.platform, "supported": False, "capture_exclusion": "none"}
 
 
@@ -134,6 +127,23 @@ class OverlayWindow(QWidget):
         self.frame_origin = (int(frame_origin[0]), int(frame_origin[1]))
         self.frame_size = (int(frame_size[0]), int(frame_size[1]))
         self.dpr = float(dpr) if dpr > 0 else 1.0
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            # Physical virtual-desktop coordinates, including negative monitor origins.
+            handle = wintypes.HWND(int(self.winId()))
+            user = ctypes.windll.user32
+            if not user.SetWindowPos(handle, wintypes.HWND(-1), *self.frame_origin,
+                                     *self.frame_size, 0x0010):  # SWP_NOACTIVATE
+                raise ctypes.WinError()
+            rect = wintypes.RECT()
+            if not user.GetWindowRect(handle, ctypes.byref(rect)):
+                raise ctypes.WinError()
+            if (rect.left, rect.top, rect.right-rect.left, rect.bottom-rect.top) != (*self.frame_origin, *self.frame_size):
+                raise RuntimeError("SetWindowPos: DPI / geometry mismatch")
+            self.dpr = self.devicePixelRatioF()
+            return
         geom = overlay_window_geometry(self.frame_origin, self.frame_size, self.dpr)
         self.setGeometry(geom.x, geom.y, geom.width, geom.height)
 
@@ -148,55 +158,35 @@ class OverlayWindow(QWidget):
         self._target_window_valid = window_valid
         self._target_hwnd = hwnd
 
-    def _try_exclude_from_capture(self) -> bool:
-        if sys.platform != "win32":
-            return False
-        try:
-            import ctypes
-
-            hwnd = int(self.winId())
-            user32 = ctypes.windll.user32
-            result = user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
-            return bool(result)
-        except Exception:
-            return False
-
     def show_overlay(self) -> bool:
-        if not self.support.get("supported", False):
+        if not self.support["supported"]:
             return False
+        import ctypes
+        from ctypes import wintypes
+
+        user = ctypes.windll.user32
+        handle = wintypes.HWND(int(self.winId()))
+        affinity = wintypes.DWORD()
+        self._capture_excluded = False
+        if not user.SetWindowDisplayAffinity(handle, WDA_EXCLUDEFROMCAPTURE):
+            raise RuntimeError(f"SetWindowDisplayAffinity: {ctypes.WinError()}")
+        if not user.GetWindowDisplayAffinity(handle, ctypes.byref(affinity)):
+            raise ctypes.WinError()
+        if affinity.value != WDA_EXCLUDEFROMCAPTURE:
+            return False
+        self._capture_excluded = True
         self.show()
-        if sys.platform == "win32":
-            self._capture_excluded = self._try_exclude_from_capture()
-            if not self._capture_excluded:
-                # Guarantee the overlay cannot contaminate analysed frames.
-                self.hide()
-                return False
-        else:
-            self._capture_excluded = False
+        self.set_geometry_from_frame(self.frame_origin, self.frame_size)
         self.refresh_timer.start()
-        return True
+        self.refresh_visibility()
+        return self.isVisible()
 
     def refresh_visibility(self) -> None:
-        if not self.isVisible():
-            return
-        if self._target_window_valid is not None:
-            try:
-                if not self._target_window_valid():
-                    self.hide()
-                    return
-            except Exception:
-                self.hide()
-                return
-        if self._focus_monitor is not None:
-            try:
-                focused = bool(self._focus_monitor.has_focus())
-            except Exception:
-                focused = False
-            if not focused:
-                self.hide()
-                return
-        if not self.isVisible():
-            self.show()
+        try:
+            if self._target_window_valid and not self._target_window_valid():
+                self.hide_overlay()
+        except Exception:
+            self.hide_overlay()
 
     def hide_overlay(self) -> None:
         self.refresh_timer.stop()

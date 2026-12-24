@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from capture.errors import WaitingForWindow
 from capture.models import Frame
 from capture.sources import CaptureSource
 from vision.metrics import VisionMetricsSnapshot, VisionMetricsTracker
@@ -165,7 +166,7 @@ class LatestFramePipeline:
             captured_at = float(self.clock())
             try:
                 if not self.capture.is_available():
-                    self._report_error("capture_unavailable", "capture source is unavailable")
+                    self._report_error("capture_unavailable", getattr(self.capture, "last_error", "") or "capture source is unavailable")
                     if self.stop_on_capture_error:
                         break
                     self._stop_event.wait(0.2)
@@ -173,6 +174,9 @@ class LatestFramePipeline:
                 frame = self.capture.grab()
                 if not isinstance(frame, Frame):
                     raise RuntimeError("capture returned an invalid frame")
+            except WaitingForWindow:
+                self._stop_event.wait(0.1)
+                continue
             except Exception as exc:
                 code = "capture_unavailable" if "unavailable" in str(exc).lower() else "capture_error"
                 self._report_error(code, str(exc))

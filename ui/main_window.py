@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -46,7 +48,14 @@ from config.diagnostics import (
     build_environment_report,
     save_language,
 )
-from config.models import ConfigError, Profile, TokenSetting, normalize_profile, validate_profile
+from config.models import (
+    ConfigError,
+    MovementSettings,
+    Profile,
+    TokenSetting,
+    normalize_profile,
+    validate_profile,
+)
 from config.profile_store import ProfileStore
 from controller.diagnostics import ControllerDiagnostics, DiagnosticResult
 from controller.simulated import SimulatedController
@@ -56,6 +65,7 @@ from engine.preflight import PreflightCheck, RealModeReadiness, check_real_mode_
 from engine.runtime import RuntimeBundle, RuntimeOptions
 from engine.states import ACTIVE_STATES, SessionState
 from i18n import DEFAULT_LOCALE, Translator, locale_display_name
+from navigation.calibration import build_calibration_report, format_calibration_report
 from telemetry.export import (
     default_diagnostics_dir,
     default_export_path,
@@ -140,6 +150,12 @@ class MainWindow(QMainWindow):
         self._last_diag_mode = "simulate"
         self._diag_recorder: DiagnosticRecorder | None = None
         self._journal_records: list[dict[str, Any]] = []
+        self._last_controller_command: str | None = None
+        self._last_movement_reason: str = "no_command"
+        self._last_player_pos: tuple[float, float] | None = None
+        self._last_target_display: str | None = None
+        self._pending_start_at_field = False
+        self._pending_single_target = False
 
         self._bridge = _GuiBridge(self)
         self._bridge.engine_event.connect(self._on_engine_event)
@@ -270,6 +286,33 @@ class MainWindow(QMainWindow):
         field_layout.addWidget(self.cannon_check)
         left_layout.addWidget(self.field_group)
 
+        self.calibration_group = QGroupBox(left)
+        calibration_layout = QGridLayout(self.calibration_group)
+        self.player_anchor_label = QLabel(self.calibration_group)
+        calibration_layout.addWidget(self.player_anchor_label, 0, 0)
+        self.player_anchor_edit = QLineEdit(self.calibration_group)
+        calibration_layout.addWidget(self.player_anchor_edit, 0, 1)
+        self.detection_roi_label = QLabel(self.calibration_group)
+        calibration_layout.addWidget(self.detection_roi_label, 1, 0)
+        self.roi_edit = QLineEdit(self.calibration_group)
+        calibration_layout.addWidget(self.roi_edit, 1, 1)
+        self.apply_calibration_button = QPushButton(self.calibration_group)
+        self.movement_test_button = QPushButton(self.calibration_group)
+        self.single_collect_button = QPushButton(self.calibration_group)
+        self.gather_field_button = QPushButton(self.calibration_group)
+        self.camera_calibration_button = QPushButton(self.calibration_group)
+        self.route_calibration_button = QPushButton(self.calibration_group)
+        calibration_layout.addWidget(self.apply_calibration_button, 2, 0)
+        calibration_layout.addWidget(self.movement_test_button, 2, 1)
+        calibration_layout.addWidget(self.single_collect_button, 3, 0)
+        calibration_layout.addWidget(self.gather_field_button, 3, 1)
+        calibration_layout.addWidget(self.camera_calibration_button, 4, 0)
+        calibration_layout.addWidget(self.route_calibration_button, 4, 1)
+        self.calibration_status_label = QLabel(self.calibration_group)
+        self.calibration_status_label.setWordWrap(True)
+        calibration_layout.addWidget(self.calibration_status_label, 5, 0, 1, 2)
+        left_layout.addWidget(self.calibration_group)
+
         self.controller_diag_group = QGroupBox(left)
         diag_layout = QVBoxLayout(self.controller_diag_group)
         self.controller_diag_hint_label = QLabel(self.controller_diag_group)
@@ -392,6 +435,9 @@ class MainWindow(QMainWindow):
         self.templates_info_label = QLabel(self.state_group)
         self.templates_info_label.setWordWrap(True)
         state_layout.addWidget(self.templates_info_label, 5, 0, 1, 2)
+        self.movement_status_label = QLabel(self.state_group)
+        self.movement_status_label.setWordWrap(True)
+        state_layout.addWidget(self.movement_status_label, 6, 0, 1, 2)
         right_layout.addWidget(self.state_group)
 
         self.preview_group = QGroupBox(right)
@@ -482,6 +528,12 @@ class MainWindow(QMainWindow):
         self.copy_journal_button.clicked.connect(self._copy_journal_clicked)
         self.clear_journal_button.clicked.connect(self._clear_journal_clicked)
         self.export_diagnostics_button.clicked.connect(self._export_diagnostics_clicked)
+        self.apply_calibration_button.clicked.connect(self._apply_calibration_clicked)
+        self.movement_test_button.clicked.connect(self._movement_test_clicked)
+        self.single_collect_button.clicked.connect(self._single_collect_test_clicked)
+        self.gather_field_button.clicked.connect(self._gather_field_clicked)
+        self.camera_calibration_button.clicked.connect(self._camera_calibration_clicked)
+        self.route_calibration_button.clicked.connect(self._route_calibration_clicked)
 
     def _safe_environment_report(self) -> EnvironmentReport:
         try:
@@ -577,6 +629,26 @@ class MainWindow(QMainWindow):
         self.token_table.setHorizontalHeaderLabels(
             [loc.t("table.token"), loc.t("table.category"), loc.t("table.collect"), loc.t("table.priority")]
         )
+        self.calibration_group.setTitle(loc.t("group.tests_calibration"))
+        self.player_anchor_label.setText(loc.t("label.player_anchor"))
+        self.player_anchor_edit.setToolTip(loc.t("tooltip.player_anchor"))
+        self.player_anchor_edit.setPlaceholderText("0.50,0.62")
+        self.detection_roi_label.setText(loc.t("label.detection_roi"))
+        self.roi_edit.setToolTip(loc.t("tooltip.detection_roi"))
+        self.roi_edit.setPlaceholderText("0,0,1,1")
+        self.apply_calibration_button.setText(loc.t("button.apply_calibration"))
+        self.movement_test_button.setText(loc.t("button.movement_test"))
+        self.movement_test_button.setToolTip(loc.t("tooltip.movement_test"))
+        self.single_collect_button.setText(loc.t("button.single_collect"))
+        self.single_collect_button.setToolTip(loc.t("tooltip.single_collect"))
+        self.gather_field_button.setText(loc.t("button.gather_field"))
+        self.gather_field_button.setToolTip(loc.t("tooltip.gather_field"))
+        self.camera_calibration_button.setText(loc.t("button.camera_calibration"))
+        self.camera_calibration_button.setToolTip(loc.t("tooltip.camera_calibration"))
+        self.route_calibration_button.setText(loc.t("button.route_calibration"))
+        self.route_calibration_button.setToolTip(loc.t("tooltip.route_calibration"))
+        self._update_calibration_label()
+        self._update_movement_status_label()
         self.controller_diag_group.setTitle(loc.t("group.controller_diag"))
         self.controller_diag_hint_label.setText(loc.t("diag.hint"))
         self.diag_forward_button.setText(loc.t("diag.forward"))
@@ -785,6 +857,11 @@ class MainWindow(QMainWindow):
         if index >= 0:
             self.field_combo.setCurrentIndex(index)
         self.cannon_check.setChecked(profile.cannon_enabled)
+        anchor = profile.movement.player_anchor
+        self.player_anchor_edit.setText(
+            f"{anchor[0]:.3f},{anchor[1]:.3f}" if anchor is not None else ""
+        )
+        self.roi_edit.setText(",".join(f"{float(v):.3f}" for v in profile.detection_roi))
         self.threshold_spin.setValue(profile.confidence_threshold)
         settings = profile.token_map()
         for token_id in self.catalog.token_order:
@@ -795,11 +872,56 @@ class MainWindow(QMainWindow):
         self._update_templates_info()
         self._on_field_changed()
 
+    def _parse_anchor_text(self, text: str) -> tuple[float, float] | None:
+        text = text.strip()
+        if not text:
+            return None
+        parts = [part.strip() for part in text.replace(";", ",").split(",") if part.strip()]
+        if len(parts) != 2:
+            raise ConfigError(self.loc.t("error.invalid_calibration"))
+        try:
+            x, y = (float(part) for part in parts)
+        except ValueError as exc:
+            raise ConfigError(self.loc.t("error.invalid_calibration")) from exc
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+            raise ConfigError(self.loc.t("error.invalid_calibration"))
+        return (x, y)
+
+    def _parse_roi_text(self, text: str) -> tuple[float, float, float, float]:
+        text = text.strip()
+        if not text:
+            return (0.0, 0.0, 1.0, 1.0)
+        parts = [part.strip() for part in text.replace(";", ",").split(",") if part.strip()]
+        if len(parts) != 4:
+            raise ConfigError(self.loc.t("error.invalid_roi"))
+        try:
+            x, y, w, h = (float(part) for part in parts)
+        except ValueError as exc:
+            raise ConfigError(self.loc.t("error.invalid_roi")) from exc
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 and 0.01 <= w <= 1.0 and 0.01 <= h <= 1.0):
+            raise ConfigError(self.loc.t("error.invalid_roi"))
+        if x + w > 1.0001 or y + h > 1.0001:
+            raise ConfigError(self.loc.t("error.invalid_roi"))
+        return (x, y, w, h)
+
     def _profile_from_ui(self) -> Profile:
         profile = self._base_profile.copy()
         profile.field_id = str(self.field_combo.currentData())
         profile.cannon_enabled = self.cannon_check.isChecked()
         profile.confidence_threshold = float(self.threshold_spin.value())
+        if hasattr(self, "player_anchor_edit"):
+            anchor = self._parse_anchor_text(self.player_anchor_edit.text())
+            roi = self._parse_roi_text(self.roi_edit.text())
+            profile.detection_roi = roi
+            base_anchor = self._base_profile.movement.player_anchor
+            calibrated = bool(
+                self._base_profile.movement.calibrated
+                and anchor is not None
+                and base_anchor is not None
+                and abs(anchor[0] - base_anchor[0]) <= 1e-9
+                and abs(anchor[1] - base_anchor[1]) <= 1e-9
+            )
+            profile.movement = replace(profile.movement, player_anchor=anchor, calibrated=calibrated)
         profile.tokens = [
             TokenSetting(
                 token_id,
@@ -1055,7 +1177,9 @@ class MainWindow(QMainWindow):
                 return info.region
         return None
 
-    def _build_runtime_options(self, mode: str) -> RuntimeOptions:
+    def _build_runtime_options(
+        self, mode: str, *, start_at_field: bool = False, single_target: bool = False
+    ) -> RuntimeOptions:
         region = self._resolve_region()
         frames_dir = self.frames_edit.text().strip() or None
         window_title = self.window_combo.currentText().strip() or None
@@ -1073,10 +1197,12 @@ class MainWindow(QMainWindow):
             region=region,
             window_title=window_title,
             allow_real_input=allow_real,
-            tick_interval_s=0.06,
+            tick_interval_s=0.02,
             loop_frames=True,
             journal_path=str(paths.default_logs_dir() / "journal.jsonl"),
             focus_grace_s=5.0,
+            start_at_field=bool(start_at_field),
+            single_target=bool(single_target),
         )
 
     # ------------------------------------------------------------------ live vision
@@ -1269,7 +1395,7 @@ class MainWindow(QMainWindow):
                 logger.exception("error closing runtime bundle")
 
     # ------------------------------------------------------------------ button handlers
-    def _start_clicked(self) -> None:
+    def _start_clicked(self, *_args: Any, start_at_field: bool = False, single_target: bool = False) -> None:
         mode = self._current_mode()
         if mode == "live_vision":
             self._start_live_vision()
@@ -1288,10 +1414,22 @@ class MainWindow(QMainWindow):
                 return
         try:
             profile = self._profile_from_ui()
-            options = self._build_runtime_options(mode)
+            options = self._build_runtime_options(
+                mode, start_at_field=start_at_field, single_target=single_target
+            )
         except ConfigError as exc:
             self._show_error(self.loc.t("title.error_settings"), self.loc.error_message(exc))
             return
+        except Exception as exc:
+            self._show_error(self.loc.t("title.error_settings"), self.loc.runtime_error_message(exc))
+            return
+        if single_target:
+            self._append_journal(self.loc.t("log.starting_single_collect"))
+        self._last_controller_command = None
+        self._last_movement_reason = "no_command"
+        self._last_player_pos = None
+        self._last_target_display = None
+        self._update_movement_status_label()
         self._dispose_controller_diag(reset_label=True)
         self._dispose_live()
         self._dispose_bundle()
@@ -1331,7 +1469,7 @@ class MainWindow(QMainWindow):
         self._update_status()
         self._update_controls()
         try:
-            self.runner.start(profile)
+            self.runner.start(profile, start_at_field=start_at_field)
         except Exception as exc:
             self._start_pending = False
             self._show_error(
@@ -1382,6 +1520,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self._append_journal(self.loc.format_event(event), level=None)
+        self._handle_movement_event(event)
         if event.kind == EventKind.WAITING_FOR_FOCUS:
             self._waiting_focus = True
         elif event.kind in (EventKind.FOCUS_ACQUIRED, EventKind.FAULT):
@@ -1655,6 +1794,17 @@ class MainWindow(QMainWindow):
         self.real_check_button.setEnabled(config_enabled and mode == "real")
         for button in (*self._diag_action_buttons.values(), self.diag_release_button):
             button.setEnabled(config_enabled)
+        for widget in (
+            self.player_anchor_edit,
+            self.roi_edit,
+            self.apply_calibration_button,
+            self.movement_test_button,
+            self.single_collect_button,
+            self.gather_field_button,
+            self.camera_calibration_button,
+            self.route_calibration_button,
+        ):
+            widget.setEnabled(config_enabled)
         self.save_frame_button.setEnabled(not self._closing)
         self.record_diag_button.setEnabled(not self._closing)
         self.save_diag_frames_check.setEnabled(not self._closing and self._diag_recorder is None)
@@ -1688,6 +1838,172 @@ class MainWindow(QMainWindow):
         self.resume_button.setEnabled(state == SessionState.PAUSED)
         self.stop_button.setEnabled(state in ACTIVE_STATES or state in (SessionState.PAUSED, SessionState.RECOVERING))
         self.emergency_button.setEnabled(state in ACTIVE_STATES or state in (SessionState.PAUSED, SessionState.RECOVERING))
+
+    # ------------------------------------------------------------------ calibration and tests
+    def _update_calibration_label(self) -> None:
+        if not hasattr(self, "calibration_status_label"):
+            return
+        profile = self._base_profile
+        text = self.loc.calibration_status_text(profile.movement, profile.detection_roi)
+        self.calibration_status_label.setText(text)
+        self.calibration_status_label.setToolTip(text)
+
+    def _movement_status_text(self) -> str:
+        loc = self.loc
+        movement = self._base_profile.movement
+        if self._last_player_pos is not None:
+            player_text = f"({self._last_player_pos[0]:.0f},{self._last_player_pos[1]:.0f})"
+        elif movement.player_anchor is not None:
+            player_text = f"({movement.player_anchor[0]:.2f},{movement.player_anchor[1]:.2f})"
+        else:
+            player_text = loc.t("calibration.anchor_unset")
+        target_text = self._last_target_display or loc.t("value.none")
+        command_text = self._last_controller_command or loc.t("movement_status.no_command")
+        reason_text = loc.movement_reason(self._last_movement_reason)
+        return loc.t(
+            "movement_status.line",
+            player=player_text,
+            target=target_text,
+            command=command_text,
+            reason=reason_text,
+        )
+
+    def _update_movement_status_label(self) -> None:
+        if not hasattr(self, "movement_status_label"):
+            return
+        text = self._movement_status_text()
+        self.movement_status_label.setText(text)
+        self.movement_status_label.setToolTip(text)
+
+    def _handle_movement_event(self, event: EngineEvent) -> None:
+        kind = event.kind
+        data = event.data or {}
+        if kind == EventKind.CONTROLLER_COMMAND:
+            action = str(data.get("action", "?"))
+            key = str(data.get("key") or data.get("button") or "")
+            phase = str(data.get("phase", ""))
+            duration = data.get("duration_ms")
+            command = f"{action} {key} [{phase}]"
+            if duration is not None:
+                command += f" {float(duration):.1f}ms"
+            if action == "release_all":
+                command = f"release_all [{phase}]"
+            self._last_controller_command = command
+        elif kind == EventKind.MOVEMENT_COMMAND:
+            movement = data.get("movement") or {}
+            target = data.get("target") or {}
+            keys_text = ",".join(str(k) for k in (data.get("keys") or movement.get("keys") or []))
+            self._last_controller_command = f"movement {keys_text} [sent]"
+            self._last_movement_reason = "movement_pulse_started"
+            if target:
+                self._last_target_display = self.loc.token_name(str(target.get("token_type", "?")))
+            if movement.get("player_x") is not None:
+                self._last_player_pos = (float(movement["player_x"]), float(movement["player_y"]))
+        elif kind in (EventKind.MOVEMENT_PROGRESS, EventKind.MOVEMENT_NO_PROGRESS):
+            movement = data.get("movement") or {}
+            self._last_movement_reason = "no_progress" if kind == EventKind.MOVEMENT_NO_PROGRESS else "within_arrive_radius"
+            if movement.get("player_x") is not None:
+                self._last_player_pos = (float(movement["player_x"]), float(movement["player_y"]))
+        elif kind == EventKind.TARGET_REACHED:
+            movement = data.get("movement") or {}
+            target = data.get("target") or {}
+            if target:
+                self._last_target_display = self.loc.token_name(str(target.get("token_type", "?")))
+            if movement.get("player_x") is not None:
+                self._last_player_pos = (float(movement["player_x"]), float(movement["player_y"]))
+            self._last_movement_reason = "within_arrive_radius"
+        elif kind == EventKind.TARGET_SELECTED:
+            target = data.get("target") or {}
+            if target:
+                self._last_target_display = self.loc.token_name(str(target.get("token_type", "?")))
+        elif kind == EventKind.TARGET_LOST:
+            self._last_movement_reason = "target_lost"
+        elif kind == EventKind.FAULT:
+            fault = str(data.get("fault") or "")
+            if fault in ("movement_uncalibrated", "movement_stuck", "route_unverified", "stuck"):
+                self._last_movement_reason = fault
+        elif kind == EventKind.COLLECT_UNCONFIRMED:
+            verification = data.get("verification") or {}
+            reason = str(verification.get("reason") or "")
+            if reason in ("target_still_visible", "disappeared_without_observable_change"):
+                self._last_movement_reason = reason
+        self._update_movement_status_label()
+
+    def _apply_calibration_clicked(self) -> None:
+        try:
+            anchor = self._parse_anchor_text(self.player_anchor_edit.text())
+            roi = self._parse_roi_text(self.roi_edit.text())
+            if anchor is None:
+                raise ConfigError(self.loc.t("error.invalid_calibration"))
+            profile = self._profile_from_ui()
+            profile.detection_roi = roi
+            profile.movement = replace(profile.movement, player_anchor=anchor, calibrated=True)
+            profile = validate_profile(normalize_profile(profile, self.catalog), self.catalog)
+        except (ConfigError, ValueError) as exc:
+            self._show_error(self.loc.t("title.error_settings"), self.loc.error_message(exc))
+            return
+        self._base_profile = profile.copy()
+        self._update_calibration_label()
+        self._append_journal(
+            self.loc.t(
+                "log.calibration_applied",
+                x=anchor[0],
+                y=anchor[1],
+                roi=",".join(f"{v:.2f}" for v in roi),
+            )
+        )
+        self._update_controls()
+
+    def _movement_test_clicked(self) -> None:
+        profile = self._base_profile
+        if not profile.movement.calibrated or profile.movement.player_anchor is None:
+            self._last_movement_reason = "movement_uncalibrated"
+            self._update_movement_status_label()
+            self._append_journal(self.loc.t("log.movement_test_uncalibrated"), level="warning")
+            return
+        self._run_controller_diag("forward")
+        self._last_movement_reason = "test_command_sent_unverified"
+        self._append_journal(
+            self.loc.t("log.movement_test_started", keys="W")
+        )
+        self._update_movement_status_label()
+
+    def _single_collect_test_clicked(self) -> None:
+        if self._current_mode() == "live_vision":
+            self._append_journal(self.loc.t("log.single_collect_unavailable"), level="warning")
+            return
+        self._start_clicked(start_at_field=True, single_target=True)
+
+    def _gather_field_clicked(self) -> None:
+        if self._current_mode() == "live_vision":
+            self._append_journal(self.loc.t("log.single_collect_unavailable"), level="warning")
+            return
+        self._start_clicked(start_at_field=True, single_target=False)
+
+    def _camera_calibration_clicked(self) -> None:
+        self._run_controller_diag("camera_left")
+        self._append_journal(self.loc.t("log.camera_calibration"))
+
+    def _route_calibration_clicked(self) -> None:
+        try:
+            report = build_calibration_report(self.catalog)
+            directory = default_diagnostics_dir()
+            field_id = str(self.field_combo.currentData() or "field")
+            target = directory / f"route_calibration_{field_id}.json"
+            target.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as exc:
+            self._show_error(self.loc.t("title.error_export"), self.loc.runtime_error_message(exc))
+            return
+        summary = report["summary"]
+        self._append_journal(
+            self.loc.t(
+                "log.route_calibration",
+                summary=(
+                    f"fields={summary['fields']} routes={summary['routes']} "
+                    f"calibrated={summary['calibrated_routes']} uncalibrated={summary['uncalibrated_routes']}; {target}"
+                ),
+            )
+        )
 
     # ------------------------------------------------------------------ controller diagnostics
     def _prepare_controller_diagnostics(self) -> tuple[Any, str] | None:
@@ -1787,6 +2103,11 @@ class MainWindow(QMainWindow):
         self.controller_diag_label.setToolTip(self.loc.t("diag.hint"))
         level = "error" if result.phase == "error" else "info"
         self._append_journal(text, level=level)
+        keys_text = ",".join(result.keys) if result.keys else self.loc.t("movement_status.no_command")
+        self._last_controller_command = f"{result.action} {keys_text} [{result.phase}]"
+        if result.action in ("forward", "back", "left", "right", "sequence"):
+            self._last_movement_reason = "test_command_sent_unverified"
+        self._update_movement_status_label()
 
     def _tick_controller_diag(self) -> None:
         diagnostics = self._controller_diagnostics

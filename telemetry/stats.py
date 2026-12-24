@@ -7,6 +7,14 @@ from typing import Any
 
 _COUNTERS = (
     "frames_processed",
+    "field_sessions",
+    "route_unverified",
+    "controller_commands",
+    "targets_reached",
+    "movement_pulses",
+    "movement_progress",
+    "movement_no_progress",
+    "verify_pending",
     "navigation_started",
     "navigation_completed",
     "observations_detected",

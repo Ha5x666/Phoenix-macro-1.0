@@ -13,11 +13,21 @@ from .errors import (
     RouteUnavailableError,
     StuckError,
 )
+from .movement import (
+    CharacterMover,
+    MovementCalibrationError,
+    MovementNoProgressError,
+    MovementResult,
+)
 from .navigator import NavigationProgress, RouteNavigator
 from .routes import select_route
 from .targeting import TargetNavigator
 
 __all__ = [
+    "CharacterMover",
+    "MovementCalibrationError",
+    "MovementNoProgressError",
+    "MovementResult",
     "NavigationError",
     "NavigationProgress",
     "OrientationLostError",

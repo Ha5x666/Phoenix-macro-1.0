@@ -277,3 +277,53 @@ MSSScreenCapture → TemplateTokenDetector → TargetSelector(profile.tokens, th
 ### 17.7 Проверки
 
 - Автотесты: 222 (187 исходных + 35 новых v0.2.2) на исходниках и в frozen-тест-раннере. Реальный ввод/MSS в тестах не используется: real-runtime проверяется с подменёнными адаптерами; pynput — через fake-объекты. Реальное практическое тестирование в Roblox остаётся за пользователем.
+
+## 18. Исправления реального управления и производительности (0.2.3)
+
+По диагностическому JSON реального запуска (1920×1080, 50 шаблонов, 0.75 FPS, 1336.61 мс/кадр, 520 пропущенных кадров) подтверждены причины ложных успехов: `TargetNavigator` двигал курсор мыши и считал достижением цели попадание курсора в экранную координату, затем `pointer_click` кликал; персонаж при этом не перемещался. Маршрут `dandelion_field_walk` с `arrival_landmark: null` считал прибытием завершение последовательности клавиш. При 1.3 с/кадр токены успевали смещаться/меняться, а проверка сбора по одному кадру «исчезла + изменилась сцена» давала ложные подтверждения. Постоянные переключения целей происходили из-за `current_lost` между медленными кадрами (без трекинга и с `stale_after_ms=1000`).
+
+### 18.1 Контроллер и журналирование
+
+- `controller/observed.py: InstrumentedController` оборачивает любой `Controller` (внутри `Engine` используется `_control`, публичный `engine.controller` остаётся исходным) и пишет `controller_command` на каждое `move_mouse_to/click/key_down/key_up/tap_key/release_all` с фазой, ошибкой, удерживаемыми клавишами и длительностью удержания (`duration_ms`). Ошибки не скрываются и пробрасываются.
+- `Engine._on_controller_command` добавляет структурированное событие в журнал/JSONL и счётчик `controller_commands`. Команда контроллера — факт отправки, а не подтверждение движения.
+
+### 18.2 Движение персонажа с обратной связью (`navigation/movement.py`)
+
+- `MovementSettings` в `config/models.py` (`profiles` JSON -> `movement`): `calibrated` (по умолчанию `false`), `player_anchor` (нормированные `x,y`), `camera_heading` (`screen_relative`), `arrive_radius_px`, `arrive_confirm_frames` (по умолчанию 2), `pulse_ms`, `max_pulses`, `stuck_after_pulses`, `min_progress_px`, `approach_timeout_ms`. Старые профили без секции загружаются некалиброванными.
+- `CharacterMover` активируется в `Engine(vision_movement=True)` (RuntimeOptions `mode="real"` по умолчанию; можно переопределить `vision_movement`). Без калибровки поднимает `MovementCalibrationError` (`fault=movement_uncalibrated`) до отправки клавиш. При калибровке выбирает W/A/S/D по вектору от `player_anchor` к центру цели, отправляет импульсы через `_control.key_down`, отпускает по `pulse_ms` на следующем свежем кадре, считает прогресс по уменьшению расстояния (`min_progress_px`), прибытие — только после `arrive_confirm_frames` последовательных свежих кадров в радиусе. Нет прогресса N импульсов/таймаут/лимит импульсов → `MovementNoProgressError` (`fault=movement_stuck`) с освобождением клавиш; потеря цели/`pause`/`stop`/`emergency` → `abort()` и освобождение клавиш.
+- События: `movement_command` (ключи, `pulse_ms`, `movement_verified=False`), `movement_progress`/`movement_no_progress`, `target_reached` (с `approach_confirmed=True` и координатами персонажа/цели/дистанцией). Курсор мыши при движении не используется; только после подтверждённого прибытия и только для механики `pointer_click` курсор перемещается в экранную точку цели.
+- Старый `TargetNavigator` остаётся для Simulation/Replay и обратной совместимости; в Real он больше не используется.
+
+### 18.3 Навигация и тестовые режимы
+
+- `Engine(require_visual_arrival=True)` (Real-режим): маршрут с `arrival_landmark is None` отклоняется до отправки клавиш (`fault=route_unverified`, счётчик `route_unverified`); маршрут с ориентиром завершает шаги только ожиданием ориентира, при таймауте — `orientation_lost`, событие `navigation_arrived` без ориентира не публикуется.
+- `Engine.start(profile, start_at_field=True)` и `RuntimeOptions.start_at_field`/CLI `--start-at-field` — тестовый сбор на текущем поле без навигации: переходы `IDLE -> NAVIGATING -> FARMING` с reason `start_at_field`, событие `field_session_started`, ни одной клавиши навигации не отправляется.
+- `single_target=True`/`--single-target` — после первого `collect_confirmed`/`collect_unconfirmed` сессия переходит в `STOPPED` (`stopped` с `single_target=True`, `outcome`), удобно для теста одного токена.
+
+### 18.4 Строгая проверка сбора
+
+- В `vision_movement`-режиме `verify_min_absence_frames = max(2, profile.verify_min_absence_frames)`: после действия сбора цель должна отсутствовать на нескольких последовательных свежих кадрах и сцена — измениться вне bbox цели. Промежуточные кадры публикуют `verify_pending` и остаются в `VERIFYING`; один кадр исчезновения или только изменение сцены не подтверждают сбор. Если цель снова видна — `collect_unconfirmed` (`target_still_visible`).
+- `collect_confirmed` в строгом режиме содержит `approach_confirmed=True` и `absence_frames`; события `collect_attempt`/`collect_confirmed`/`collect_unconfirmed` сохраняют приоритет `Candidate`. Регрессионные тесты подтверждают отсутствие подтверждений при неподвижном персонаже (`movement_stuck`), некалиброванном движении, естественном исчезновении цели и одиночном кадре до подтверждения.
+
+### 18.5 Ускорение компьютерного зрения
+
+- `vision/matcher.py`: адаптивный coarse-поиск (`adaptive_coarse=True`, `target_coarse_px=20` по умолчанию): каждый масштабированный шаблон приводится к примерно постоянному coarse-размеру, поэтому крупные шаблоны (до 657 px) ищутся на сильно уменьшенном кадре; coarse-кадры разных коэффициентов кэшируются на время кадра; подготовленные шаблоны/маски/grayscale создаются один раз при инициализации. `TemplateMatcher.match_tracked()` повторно ищет один шаблон в малом ROI вокруг предыдущего bbox.
+- `vision/detectors.py: TemplateTokenDetector`: `roi` (нормированный прямоугольник) и `exclude_regions` (список нормированных прямоугольников HUD/исключений), координаты всегда возвращаются в пикселях полного кадра; `tracking` с `full_scan_interval` (по умолчанию 10), `search_margin_px=48`, `track_threshold_margin=0.03`, `max_missed_frames=1`; трекам присваивается `track_id`, который сохраняется в `Observation.to_dict()`; полное сканирование раз в N кадров и при отсутствии треков, между ними — только локальный трекинг. `build_token_detector` передаёт ROI/исключения/трекинг из профиля.
+- `engine/pipeline.py: LatestFramePipeline`: отдельные потоки захвата и распознавания, единственный слот `pending` (новый кадр перезаписывает непроцессированный, счётчик `skipped_frames`/`missed_frames`), последний готовый `PipelineSnapshot` читается без блокировки; ошибки захвата/распознавания публикуются без падения потока. `LiveVisionSession.start()` теперь использует этот конвейер; `process_once()` оставлен для детерминированных тестов. `EngineRunner` использует фиксированное расписание без добавления полного `tick_interval_s` после медленного кадра; GUI Real/Simulation использует `tick_interval_s=0.02`, CLI `--tick-ms` по умолчанию 20.
+- `Observation`/`RawMatch`: `scale`, `track_id`; в GUI список объектов показывает `bbox` и масштаб.
+
+### 18.6 AI Gather
+
+- `TargetSelector._same_target` при наличии `track_id` у обоих кандидатов сравнивает id трека (цель, сместившаяся по экрану, не теряется между кадрами); без трекинга остаётся прежняя проверка по расстоянию.
+- `set_processing_latency_ms()`: эффективный `stale_after_s = max(base_stale_after_s, (processing_latency_ms + 250)/1000)`. `Engine.tick` штампует кадр временем начала захвата, выбирает наблюдения по времени завершения обработки и передаёт реальную задержку; свежий кадр не отбрасывается из-за 1.3 с обработки, а старые наблюдения с истёкшим временем по-прежнему исключаются. Приоритеты, `switch_margin`, `min_switch_interval_ms` и логика `current_lost` сохранены.
+
+### 18.7 GUI и локализация
+
+- Добавлена группа «Тесты и калибровка»: поля «Позиция персонажа (x,y 0..1)» и «ROI распознавания (x,y,w,h 0..1)», кнопки «Применить калибровку» (валидация, сохранение в профиль, перевод `movement.calibrated=true`), «Тест перемещения» (без калибровки отказ с причиной, с калибровкой — пробный импульс с явным «перемещение НЕ подтверждено»), «Тест сбора одного токена», «Сбор на текущем поле», «Калибровка камеры» (пробный поворот + инструкция), «Калибровка маршрута» (отчёт `logs/diagnostics/route_calibration_<field>.json`).
+- В панели состояния строка «Персонаж · Цель · Команда · Причина»: обновляется по событиям `controller_command`, `movement_command`, `movement_progress/no_progress`, `target_reached`, `target_lost`, `fault`; показывает координаты персонажа/цели, последнюю команду и локализованную причину отсутствия движения. Все новые строки добавлены в `i18n/strings.py` (ru_RU/en_US), включая события `field_session_started`, `controller_command`, `movement_*`, `target_reached`, `verify_pending`, `stopped_single_target` и причины `route_unverified`, `movement_uncalibrated`, `movement_stuck`, `movement_pulse_started`, `within_arrive_radius`.
+- `Translator.format_event` форматирует новые события; уровни: `movement_no_progress`/`verify_pending` — предупреждения.
+
+### 18.8 Проверки 0.2.3
+
+- Автотесты: **239** (222 предыдущих + 17 новых в `tests/test_v023.py` и `tests/test_v023_gui.py`): модели/совместимость профилей, логирование контроллера и длительностей, трекинг/ROI/исключения/координаты, `LatestFramePipeline` (последний кадр, перезапись, ошибки, остановка), гистерезис по `track_id` и латентность stale, полный CV-цикл движения к цели с подтверждением 2 кадров, отказ без калибровки, неподвижный персонаж → `movement_stuck`, потеря цели, естественное исчезновение, `single_target`, `route_unverified`, `start_at_field` и GUI-калибровка/кнопки/локализация.
+- Замеры синтетического 1920×1080 (50 шаблонов, 25 кадров, 1 токен, `tools/benchmark_vision.py`): до оптимизации в нашей среде полный кадр ~1675 мс (пользовательская диагностика: 1336.61 мс, 0.75 FPS); после: полный скан ~403 мс, трекинг ~6.1 мс, среднее 53.8 мс (18.6 FPS) по всему кадру; с ROI 0.05,0.12,0.90,0.78 и исключением HUD: полный скан ~294 мс, среднее 41.1 мс (24.3 FPS). Это синтетический замер скорости, не точность и не гарантия FPS в реальном Roblox.

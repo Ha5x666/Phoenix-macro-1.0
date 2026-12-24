@@ -833,7 +833,7 @@ def test_real_runtime_initializes_controller_and_releases_key_on_focus_loss(cata
 
     field = simple_field(
         "real_field",
-        routes=(Route("real_hold", "walk", steps=(RouteStep("hold", "w", 2000),), arrival_timeout_ms=5000),),
+        routes=(Route("real_hold", "walk", steps=(RouteStep("hold", "w", 2000),), arrival_timeout_ms=5000, arrival_landmark="gate"),),
     )
     small = catalog_with_fields(catalog, [field], token_ids=["focus"])
     profile = profile_for(small, field_id="real_field")

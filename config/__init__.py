@@ -4,6 +4,7 @@ from .catalog import Catalog, classify_token, humanize_token_id
 from .models import (
     ConfigError,
     FieldDefinition,
+    MovementSettings,
     Profile,
     Route,
     RouteStep,
@@ -19,6 +20,7 @@ __all__ = [
     "Catalog",
     "ConfigError",
     "FieldDefinition",
+    "MovementSettings",
     "Profile",
     "ProfileStore",
     "Route",

@@ -42,6 +42,7 @@ class _ScaledTemplate:
     coarse_width: int
     coarse_height: int
     scale: float
+    coarse_factor: float = 0.4
 
 
 def load_reference_template(path: Path | str, label: str | None = None) -> ReferenceTemplate:
@@ -88,6 +89,11 @@ def _resize_template(
     template: ReferenceTemplate,
     scale: float,
     coarse_factor: float,
+    *,
+    adaptive_coarse: bool = False,
+    target_coarse_px: int = 20,
+    min_coarse_factor: float = 0.05,
+    max_coarse_factor: float = 0.5,
 ) -> _ScaledTemplate | None:
     width = max(1, int(round(template.width * scale)))
     height = max(1, int(round(template.height * scale)))
@@ -106,10 +112,25 @@ def _resize_template(
         return None
     gray = cv2.cvtColor(np.ascontiguousarray(bgr), cv2.COLOR_BGR2GRAY)
 
-    coarse_w = max(1, int(round(width * coarse_factor)))
-    coarse_h = max(1, int(round(height * coarse_factor)))
+    factor = float(coarse_factor)
+    if adaptive_coarse:
+        # Normalise the coarse template to a small, roughly constant size so
+        # large source templates (up to 657 px) are searched on a very small
+        # downscaled frame instead of paying full coarse cost per template.
+        longest = max(width, height)
+        factor = max(min_coarse_factor, min(max_coarse_factor, float(target_coarse_px) / float(max(1, longest))))
+        if factor >= 1.0:
+            factor = 0.5
+    coarse_w = max(1, int(round(width * factor)))
+    coarse_h = max(1, int(round(height * factor)))
     if coarse_w < 4 or coarse_h < 4:
-        return None
+        # Keep at least a 4 px coarse side where possible.
+        factor = max(factor, 4.0 / float(max(1, min(width, height))))
+        factor = min(0.5, factor)
+        coarse_w = max(4, int(round(width * factor)))
+        coarse_h = max(4, int(round(height * factor)))
+    if coarse_w > width or coarse_h > height:
+        coarse_w, coarse_h = width, height
     if coarse_w == width and coarse_h == height:
         coarse_gray = gray
         coarse_mask = mask
@@ -131,6 +152,7 @@ def _resize_template(
         coarse_width=coarse_w,
         coarse_height=coarse_h,
         scale=scale,
+        coarse_factor=factor,
     )
 
 
@@ -184,9 +206,13 @@ class TemplateMatcher:
         nms_iou: float = 0.35,
         min_size: int = 8,
         coarse_factor: float = 0.4,
-        coarse_threshold_margin: float = 0.05,
+        coarse_threshold_margin: float = 0.10,
         gray_refine_margin: float = 0.05,
         refine_margin_px: int | None = None,
+        adaptive_coarse: bool = True,
+        target_coarse_px: int = 20,
+        min_coarse_factor: float = 0.05,
+        max_coarse_factor: float = 0.5,
     ) -> None:
         if not templates:
             raise TemplateLoadError("at least one template is required")
@@ -206,9 +232,15 @@ class TemplateMatcher:
         self.max_detections = int(max_detections)
         self.nms_iou = float(nms_iou)
         self.min_size = int(min_size)
-        if refine_margin_px is None:
-            refine_margin_px = max(8, int(round(4.0 / self.coarse_factor)))
-        self.refine_margin_px = int(refine_margin_px)
+        self.refine_margin_px = int(refine_margin_px) if refine_margin_px is not None else 0
+        self.adaptive_coarse = bool(adaptive_coarse)
+        if int(target_coarse_px) < 4:
+            raise ValueError("target_coarse_px must be >= 4")
+        self.target_coarse_px = int(target_coarse_px)
+        if not 0.0 < min_coarse_factor <= max_coarse_factor <= 1.0:
+            raise ValueError("coarse factor bounds must satisfy 0 < min <= max <= 1")
+        self.min_coarse_factor = float(min_coarse_factor)
+        self.max_coarse_factor = float(max_coarse_factor)
         self.scales = tuple(sorted({float(scale) for scale in scales if scale > 0}))
         if not self.scales:
             raise ValueError("scales must contain positive values")
@@ -216,12 +248,23 @@ class TemplateMatcher:
         scaled: list[_ScaledTemplate] = []
         for template in templates:
             for scale in self.scales:
-                item = _resize_template(template, scale, self.coarse_factor)
+                item = _resize_template(
+                    template,
+                    scale,
+                    self.coarse_factor,
+                    adaptive_coarse=self.adaptive_coarse,
+                    target_coarse_px=self.target_coarse_px,
+                    min_coarse_factor=self.min_coarse_factor,
+                    max_coarse_factor=self.max_coarse_factor,
+                )
                 if item is not None and min(item.width, item.height) >= self.min_size:
                     scaled.append(item)
         if not scaled:
             raise TemplateLoadError("all templates are too small after scaling")
         self._scaled = tuple(scaled)
+        self._lookup: dict[tuple[str, float], _ScaledTemplate] = {}
+        for item in self._scaled:
+            self._lookup[(item.label, round(float(item.scale), 6))] = item
 
     @property
     def scaled_count(self) -> int:
@@ -277,9 +320,10 @@ class TemplateMatcher:
         frame_h, frame_w = image.shape[:2]
         if template.width > frame_w or template.height > frame_h:
             return None
-        full_x = int(round(coarse_x / self.coarse_factor))
-        full_y = int(round(coarse_y / self.coarse_factor))
-        margin = self.refine_margin_px
+        factor = float(template.coarse_factor)
+        full_x = int(round(coarse_x / factor))
+        full_y = int(round(coarse_y / factor))
+        margin = self.refine_margin_px if self.refine_margin_px > 0 else max(8, int(round(4.0 / factor)))
         x0 = max(0, full_x - margin)
         y0 = max(0, full_y - margin)
         x1 = min(frame_w, full_x + template.width + margin)
@@ -324,6 +368,59 @@ class TemplateMatcher:
             scale=float(template.scale),
         )
 
+    def match_tracked(
+        self,
+        image_bgr: np.ndarray,
+        *,
+        label: str,
+        scale: float,
+        bbox: tuple[int, int, int, int],
+        search_margin_px: int = 48,
+        threshold: float | None = None,
+    ) -> RawMatch | None:
+        """Re-match one known template around its previous bbox (small ROI)."""
+        if not isinstance(image_bgr, np.ndarray) or image_bgr.ndim != 3 or image_bgr.shape[2] != 3:
+            raise ValueError("image_bgr must have shape (H, W, 3)")
+        if image_bgr.dtype != np.uint8:
+            raise ValueError("image_bgr must have dtype uint8")
+        key = (str(label), round(float(scale), 6))
+        template = self._lookup.get(key)
+        if template is None:
+            # Fall back to nearest configured scale for this label.
+            candidates = [item for item in self._scaled if item.label == label]
+            if not candidates:
+                return None
+            template = min(candidates, key=lambda item: abs(item.scale - float(scale)))
+        image = np.ascontiguousarray(image_bgr)
+        frame_h, frame_w = image.shape[:2]
+        if template.width > frame_w or template.height > frame_h:
+            return None
+        x, y, width, height = (int(value) for value in bbox)
+        margin = max(0, int(search_margin_px))
+        x0 = max(0, x - margin)
+        y0 = max(0, y - margin)
+        x1 = min(frame_w, x + width + margin)
+        y1 = min(frame_h, y + height + margin)
+        if x1 - x0 < template.width or y1 - y0 < template.height:
+            return None
+        roi = image[y0:y1, x0:x1]
+        try:
+            result = cv2.matchTemplate(roi, template.image_bgr, cv2.TM_SQDIFF_NORMED, mask=template.mask)
+        except cv2.error:
+            return None
+        scores = _score_map(result)
+        _, max_value, _, max_location = cv2.minMaxLoc(scores)
+        need = float(self.threshold) if threshold is None else float(threshold)
+        if float(max_value) + 1e-9 < need:
+            return None
+        loc_x, loc_y = max_location
+        return RawMatch(
+            label=template.label,
+            bbox=(x0 + int(loc_x), y0 + int(loc_y), template.width, template.height),
+            confidence=float(min(1.0, max(0.0, max_value))),
+            scale=float(template.scale),
+        )
+
     def match(self, image_bgr: np.ndarray) -> list[RawMatch]:
         if not isinstance(image_bgr, np.ndarray) or image_bgr.ndim != 3 or image_bgr.shape[2] != 3:
             raise ValueError("image_bgr must have shape (H, W, 3)")
@@ -332,19 +429,32 @@ class TemplateMatcher:
         image = np.ascontiguousarray(image_bgr)
         frame_h, frame_w = image.shape[:2]
         full_gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        if self.coarse_factor == 1.0:
-            coarse_gray = full_gray
-        else:
-            coarse_size = (
-                max(1, int(round(frame_w * self.coarse_factor))),
-                max(1, int(round(frame_h * self.coarse_factor))),
-            )
-            coarse_gray = cv2.resize(full_gray, coarse_size, interpolation=cv2.INTER_AREA)
+        coarse_cache: dict[float, np.ndarray] = {}
+
+        def coarse_for(factor: float) -> np.ndarray:
+            key = round(float(factor), 6)
+            cached = coarse_cache.get(key)
+            if cached is not None:
+                return cached
+            if key >= 1.0:
+                resized = full_gray
+            else:
+                resized = cv2.resize(
+                    full_gray,
+                    (
+                        max(1, int(round(frame_w * key))),
+                        max(1, int(round(frame_h * key))),
+                    ),
+                    interpolation=cv2.INTER_AREA,
+                )
+            coarse_cache[key] = resized
+            return resized
 
         raw: list[RawMatch] = []
         for template in self._scaled:
             if template.width > frame_w or template.height > frame_h:
                 continue
+            coarse_gray = coarse_for(template.coarse_factor)
             candidates = self._coarse_candidates(template, coarse_gray)
             for coarse_x, coarse_y in candidates:
                 refined = self._refine_candidate(template, image, full_gray, coarse_x, coarse_y)

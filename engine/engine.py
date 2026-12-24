@@ -26,6 +26,7 @@ from config.models import (
     validate_profile,
 )
 from controller.base import Controller, ControllerError
+from controller.observed import ControllerCommand, InstrumentedController
 from gather.mechanic import (
     CollectionMechanic,
     CollectActionResult,
@@ -40,6 +41,9 @@ from gather.priorities import (
 )
 from gather.verifier import FrameChangeVerifier
 from navigation import (
+    CharacterMover,
+    MovementCalibrationError,
+    MovementNoProgressError,
     NavigationError,
     OrientationLostError,
     RouteNavigator,
@@ -110,6 +114,9 @@ class Engine:
         focus_grace_s: float = 0.0,
         tick_interval_s: float | None = None,
         perf_clock: Callable[[], float] = time.perf_counter,
+        vision_movement: bool = False,
+        require_visual_arrival: bool = False,
+        single_target: bool = False,
     ) -> None:
         if detector is None and detector_factory is None:
             raise ValueError("Engine requires either detector or detector_factory")
@@ -120,6 +127,11 @@ class Engine:
         self.catalog = catalog
         self.capture = capture
         self.controller = controller
+        self._vision_movement = bool(vision_movement)
+        self._require_visual_arrival = bool(require_visual_arrival)
+        self._single_target = bool(single_target)
+        self._control = InstrumentedController(controller, on_command=self._on_controller_command)
+        self._mover: CharacterMover | None = None
         self._detector_fixed = detector
         self._detector_factory = detector_factory
         self._detector: TokenDetector | None = detector
@@ -167,6 +179,8 @@ class Engine:
         self._phase_started_at: float | None = None
         self._before_frame: Frame | None = None
         self._before_target: Candidate | None = None
+        self._verify_absent_frames = 0
+        self._last_movement: object | None = None
         self._mechanic: CollectionMechanic = PointerClickMechanic()
         self._last_collect_action: CollectActionResult | None = None
         self._active_failure: _FailureRecord | None = None
@@ -200,6 +214,17 @@ class Engine:
     @property
     def last_observations(self) -> list[Observation]:
         return list(self._last_observations)
+
+    def _on_controller_command(self, command: ControllerCommand) -> None:
+        try:
+            self.stats.increment("controller_commands")
+            self._emit(
+                EventKind.CONTROLLER_COMMAND,
+                f"{command.action} {command.phase}" + (f" key={command.key}" if command.key else ""),
+                command.to_dict(),
+            )
+        except Exception:
+            logger.exception("failed to emit controller command event")
 
     def add_listener(self, listener: EventSink) -> None:
         with self._lock:
@@ -243,6 +268,9 @@ class Engine:
             EventKind.PAUSED,
             EventKind.RESUMED,
             EventKind.ROUTE_SELECTED,
+            EventKind.MOVEMENT_COMMAND,
+            EventKind.TARGET_REACHED,
+            EventKind.COLLECT_ATTEMPT,
         ):
             logger.info("[%s] %s %s", event.state, kind, message)
         else:
@@ -290,12 +318,13 @@ class Engine:
             )
 
     # ------------------------------------------------------------------ lifecycle
-    def start(self, profile: Profile | None = None) -> bool:
+    def start(self, profile: Profile | None = None, *, start_at_field: bool = False) -> bool:
         """Validate the profile and begin a new session.
 
-        Invalid configuration raises :class:`ConfigError` without changing
-        state.  A valid profile with no usable route ends safely in ``STOPPED``
-        and returns ``False``.
+        ``start_at_field=True`` enters FARMING directly with no navigation keys
+        (a test mode for collecting on the current field).  Real/vision modes
+        require a visually confirmed route arrival; completing a key sequence
+        without a calibrated arrival landmark is never reported as arrival.
         """
         with self._lock:
             incoming = profile if profile is not None else self.default_profile
@@ -318,11 +347,22 @@ class Engine:
             self.vision_metrics.reset()
 
             field = self.catalog.field(normalized.field_id)
-            try:
-                route = select_route(field, normalized.cannon_enabled)
-            except RouteUnavailableError as exc:
-                self._route = None
-                return self._fail_start("route_unavailable", str(exc), now)
+            route: Route | None = None
+            if not start_at_field:
+                try:
+                    route = select_route(field, normalized.cannon_enabled)
+                except RouteUnavailableError as exc:
+                    self._route = None
+                    return self._fail_start("route_unavailable", str(exc), now)
+                if self._require_visual_arrival and route.arrival_landmark is None:
+                    self._route = None
+                    self.stats.increment("route_unverified")
+                    return self._fail_start(
+                        "route_unverified",
+                        f"route '{route.id}' has no calibrated arrival_landmark; "
+                        "key-sequence completion is not treated as arrival",
+                        now,
+                    )
             self._route = route
 
             try:
@@ -342,19 +382,45 @@ class Engine:
             )
             self._verifier = FrameChangeVerifier(normalized.verify_min_scene_change)
             self._target_navigator = TargetNavigator(
-                self.controller,
+                self._control,
                 max_step_px=self._max_step_px,
                 tolerance_px=self._tolerance_px,
             )
-            self._nav_session = RouteNavigator(self.controller, route)
-            self._nav_session.start(now)
+            self._mover = (
+                CharacterMover(self._control, normalized.movement)
+                if self._vision_movement
+                else None
+            )
+            self._nav_session = RouteNavigator(self._control, route) if route is not None else None
+            if self._nav_session is not None:
+                self._nav_session.start(now)
             self._reset_session_fields()
+            if self._mover is not None:
+                self._mover.reset()
             self._focus_grace_until = now + self._focus_grace_s
             self._focus_ever_acquired = False
             self._focus_wait_reported = False
             self._last_frame = None
             self._last_observations = []
             self._last_target_change_at = -math.inf
+
+            if route is None:
+                # Test mode: gather on the current field without navigation keys.
+                self._transition(SessionState.NAVIGATING, "start_at_field", now)
+                self._transition(SessionState.FARMING, "start_at_field", now)
+                self.stats.increment("field_sessions")
+                self._emit(
+                    EventKind.FIELD_SESSION_STARTED,
+                    f"started gathering on current field '{field.id}' without navigation",
+                    {
+                        "field_id": field.id,
+                        "field_name": field.name,
+                        "navigation_skipped": True,
+                        "start_at_field": True,
+                    },
+                    now=now,
+                )
+                return True
 
             self._transition(SessionState.NAVIGATING, "session_start", now)
             self.stats.increment("navigation_started")
@@ -368,6 +434,7 @@ class Engine:
                     "route_method": route.method,
                     "cannon_enabled": normalized.cannon_enabled,
                     "route": route.to_dict(),
+                    "arrival_landmark": route.arrival_landmark,
                 },
                 now=now,
             )
@@ -394,6 +461,7 @@ class Engine:
         self._phase_started_at = None
         self._before_frame = None
         self._before_target = None
+        self._verify_absent_frames = 0
         self._last_collect_action = None
         self._active_failure = None
         self._failure_records.clear()
@@ -429,8 +497,13 @@ class Engine:
                     self._nav_session.suspend(now)
                 except Exception as exc:
                     release_errors.append(f"route suspend: {exc}")
+            if self._mover is not None:
+                try:
+                    self._mover.abort()
+                except Exception as exc:
+                    release_errors.append(f"mover abort: {exc}")
             try:
-                self.controller.release_all()
+                self._control.release_all()
             except Exception as exc:
                 release_errors.append(f"controller release_all: {exc}")
             if release_errors:
@@ -482,6 +555,8 @@ class Engine:
                     self._nav_session.resume(now)
                 elif resume_state == SessionState.TARGETING and self._targeting_started_at is not None:
                     self._targeting_started_at += max(0.0, paused_for)
+                    if self._mover is not None:
+                        self._mover.reset()
                 elif resume_state == SessionState.COLLECTING:
                     # The click was already sent; restart only the observation delay.
                     self._phase_started_at = now
@@ -551,8 +626,13 @@ class Engine:
                 self._nav_session.abort()
             except Exception as exc:
                 errors.append(f"route abort: {exc}")
+        if self._mover is not None:
+            try:
+                self._mover.abort()
+            except Exception as exc:
+                errors.append(f"mover abort: {exc}")
         try:
-            self.controller.release_all()
+            self._control.release_all()
         except Exception as exc:
             errors.append(f"release_all: {exc}")
         if errors:
@@ -602,7 +682,8 @@ class Engine:
             state = self._state_machine.state
             if state in (SessionState.IDLE, SessionState.STOPPED, SessionState.RECOVERING):
                 return
-            now = float(self.clock())
+            tick_started = float(self.clock())
+            now = tick_started
             try:
                 try:
                     focused = bool(self.focus_monitor.has_focus())
@@ -659,6 +740,7 @@ class Engine:
                     return
 
                 capture_started = self._perf_clock()
+                frame_timestamp = float(self.clock())
                 try:
                     available = bool(self.capture.is_available())
                 except Exception as exc:
@@ -669,7 +751,7 @@ class Engine:
                 if not isinstance(frame, Frame):
                     raise CaptureUnavailableError("capture returned an invalid frame")
                 capture_s = self._perf_clock() - capture_started
-                frame.timestamp = now
+                frame.timestamp = frame_timestamp
                 self._last_frame = frame
                 self.stats.increment("frames_processed")
 
@@ -685,15 +767,20 @@ class Engine:
                     # the collection action delay is being awaited.
                     observations = self._last_observations
                 process_s = self._perf_clock() - vision_started
+                completed_at = float(self.clock())
+                latency_ms = max(0.0, (completed_at - tick_started) * 1000.0)
+                if self._selector is not None:
+                    self._selector.set_processing_latency_ms(latency_ms)
                 self.vision_metrics.record(
                     capture_s=capture_s,
                     process_s=process_s,
                     resolution=(frame.width, frame.height),
                     detected_count=len(observations),
-                    now=now,
+                    now=completed_at,
                     interval_s=self._tick_interval_s,
                 )
                 self._last_observations = observations
+                now = completed_at
 
                 if state == SessionState.NAVIGATING:
                     self._tick_navigating(now, landmarks)
@@ -730,6 +817,10 @@ class Engine:
             return "input_error"
         if isinstance(exc, OrientationLostError):
             return "orientation_lost"
+        if isinstance(exc, MovementCalibrationError):
+            return "movement_uncalibrated"
+        if isinstance(exc, MovementNoProgressError):
+            return "movement_stuck"
         if isinstance(exc, StuckError):
             return "stuck"
         if isinstance(exc, RouteUnavailableError):
@@ -882,6 +973,8 @@ class Engine:
         self._target = target
         self._last_target_change_at = now
         self._targeting_started_at = now
+        if self._mover is not None:
+            self._mover.reset()
         self.stats.increment("targets_selected")
         self._emit(
             EventKind.TARGET_SELECTED,
@@ -910,6 +1003,8 @@ class Engine:
             exclude_fn=lambda candidate: self._is_candidate_excluded(candidate, now),
         )
         if selection.target is None:
+            if self._mover is not None:
+                self._mover.abort()
             self._emit(
                 EventKind.TARGET_LOST,
                 "target no longer visible or eligible",
@@ -921,6 +1016,9 @@ class Engine:
             return
 
         if selection.switched:
+            if self._mover is not None:
+                self._mover.abort()
+                self._mover.reset()
             self.stats.increment("target_switches")
             self._emit(
                 EventKind.TARGET_SWITCHED,
@@ -940,21 +1038,73 @@ class Engine:
             self._target = selection.target
             if self._targeting_started_at is None:
                 self._targeting_started_at = now
-            timeout_s = self._active_profile.targeting_timeout_ms / 1000.0
-            if now - self._targeting_started_at > timeout_s + 1e-9:
-                raise StuckError(
-                    f"could not approach target '{self._target.token_type}' within "
-                    f"{self._active_profile.targeting_timeout_ms} ms"
-                )
+            if not self._vision_movement:
+                timeout_s = self._active_profile.targeting_timeout_ms / 1000.0
+                if now - self._targeting_started_at > timeout_s + 1e-9:
+                    raise StuckError(
+                        f"could not approach target '{self._target.token_type}' within "
+                        f"{self._active_profile.targeting_timeout_ms} ms"
+                    )
 
         target = self._target
         if target is None:  # defensive; selection.target was not None
             return
+
+        if self._vision_movement:
+            self._tick_vision_movement(now, frame, target)
+            return
+
         obs = target.observation
         screen_x = frame.origin_x + obs.center[0]
         screen_y = frame.origin_y + obs.center[1]
         reached = target_navigator.step_towards(screen_x, screen_y)
         if reached:
+            self._begin_collecting(now, frame, target)
+
+    def _tick_vision_movement(self, now: float, frame: Frame, target: Candidate) -> None:
+        mover = self._mover
+        if mover is None:
+            raise InvalidTransitionError("vision movement enabled without CharacterMover")
+        movement = mover.tick(now, frame, target)
+        self._last_movement = movement
+        if movement.progress is not None:
+            if movement.progress:
+                self.stats.increment("movement_progress")
+            else:
+                self.stats.increment("movement_no_progress")
+            self._emit(
+                EventKind.MOVEMENT_PROGRESS if movement.progress else EventKind.MOVEMENT_NO_PROGRESS,
+                f"movement progress={movement.progress}: {movement.reason} (distance={movement.distance})",
+                {"target": target.to_dict(), "movement": movement.to_dict()},
+                now=now,
+            )
+        if movement.command_sent:
+            self.stats.increment("movement_pulses")
+            self._emit(
+                EventKind.MOVEMENT_COMMAND,
+                f"movement command {','.join(movement.keys)} sent (movement not yet verified)",
+                {
+                    "target": target.to_dict(),
+                    "movement": movement.to_dict(),
+                    "keys": list(movement.keys),
+                    "pulse_ms": self._active_profile.movement.pulse_ms,
+                    "command_sent": True,
+                    "movement_verified": False,
+                },
+                now=now,
+            )
+        if movement.arrived:
+            self.stats.increment("targets_reached")
+            self._emit(
+                EventKind.TARGET_REACHED,
+                f"target reached by vision-confirmed approach ({movement.reason})",
+                {
+                    "target": target.to_dict(),
+                    "movement": movement.to_dict(),
+                    "approach_confirmed": True,
+                },
+                now=now,
+            )
             self._begin_collecting(now, frame, target)
 
     def _begin_collecting(self, now: float, frame: Frame, target: Candidate) -> None:
@@ -975,6 +1125,7 @@ class Engine:
         # Preserve the full Candidate (priority/cost) so later confirmed /
         # unconfirmed events never lose the priority of the selected target.
         self._before_target = target
+        self._verify_absent_frames = 0
         self._phase_started_at = now
         self.stats.increment("collect_attempts")
         self._transition(SessionState.COLLECTING, "target_reached", now)
@@ -991,7 +1142,10 @@ class Engine:
         )
         # The interaction mechanic is explicit and configurable; it is never
         # treated as proof of a successful collection by itself.
-        action = self._mechanic.perform(self.controller, target)
+        if self._vision_movement and self._mechanic.name == "pointer_click":
+            obs = target.observation
+            self._control.move_mouse_to(frame.origin_x + obs.center[0], frame.origin_y + obs.center[1])
+        action = self._mechanic.perform(self._control, target)
         self._last_collect_action = action
 
     def _tick_collecting(self, now: float) -> None:
@@ -1019,6 +1173,25 @@ class Engine:
         )
 
         if result.confirmed:
+            min_absence = int(self._active_profile.verify_min_absence_frames)
+            if self._vision_movement:
+                min_absence = max(2, min_absence)
+            self._verify_absent_frames += 1
+            if self._verify_absent_frames < min_absence:
+                self.stats.increment("verify_pending")
+                self._emit(
+                    EventKind.VERIFY_PENDING,
+                    f"target absent ({self._verify_absent_frames}/{min_absence} frames); collection pending",
+                    {
+                        "target": before_target.to_dict(),
+                        "verification": result.to_dict(),
+                        "absent_frames": self._verify_absent_frames,
+                        "required_frames": min_absence,
+                        "approach_confirmed": bool(self._vision_movement),
+                    },
+                    now=now,
+                )
+                return
             self.stats.increment("confirmed_collections")
             if record is not None:
                 try:
@@ -1032,6 +1205,8 @@ class Engine:
                     "target": before_target.to_dict(),
                     "attempt": attempts,
                     "verification": result.to_dict(),
+                    "approach_confirmed": bool(self._vision_movement),
+                    "absence_frames": self._verify_absent_frames,
                     "mechanic": self._last_collect_action.to_dict()
                     if self._last_collect_action is not None
                     else None,
@@ -1041,11 +1216,12 @@ class Engine:
             )
             self._before_frame = None
             self._before_target = None
+            self._verify_absent_frames = 0
             self._active_failure = None
             self._last_collect_action = None
             self._phase_started_at = None
             self._target = None
-            self._transition(SessionState.FARMING, "collect_confirmed", now)
+            self._finish_collect_cycle("collect_confirmed", "confirmed", now)
             return
 
         self.stats.increment("unconfirmed_collections")
@@ -1068,11 +1244,26 @@ class Engine:
         )
         self._before_frame = None
         self._before_target = None
+        self._verify_absent_frames = 0
         self._active_failure = None
         self._last_collect_action = None
         self._phase_started_at = None
         self._target = None
-        self._transition(SessionState.FARMING, "collect_unconfirmed", now)
+        self._finish_collect_cycle("collect_unconfirmed", "unconfirmed", now)
+
+    def _finish_collect_cycle(self, reason: str, outcome: str, now: float) -> None:
+        if self._single_target:
+            self._transition(SessionState.STOPPED, "single_target_test_complete", now)
+            self._emit(
+                EventKind.STOPPED,
+                f"single-target test finished ({outcome})",
+                {"emergency": False, "reason": "single_target_test_complete", "single_target": True, "outcome": outcome},
+                now=now,
+            )
+            self._reset_session_fields()
+            self._nav_session = None
+            return
+        self._transition(SessionState.FARMING, reason, now)
 
 
 __all__ = ["Engine"]

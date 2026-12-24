@@ -40,6 +40,9 @@ class RuntimeOptions:
     loop_frames: bool = True
     journal_path: str | None = "logs/journal.jsonl"
     focus_grace_s: float = 5.0
+    start_at_field: bool = False
+    vision_movement: bool | None = None
+    single_target: bool = False
 
 
 @dataclass
@@ -136,6 +139,11 @@ def build_runtime(
     landmarks_dir = catalog.asset_dir / "landmarks"
     landmark_detector = TemplateLandmarkDetector(landmarks_dir)
 
+    vision_movement = (
+        bool(options.vision_movement)
+        if options.vision_movement is not None
+        else options.mode == "real"
+    )
     engine = Engine(
         catalog=catalog,
         capture=capture,
@@ -148,6 +156,9 @@ def build_runtime(
         default_profile=default_profile,
         focus_grace_s=options.focus_grace_s if options.mode == "real" else 0.0,
         tick_interval_s=options.tick_interval_s,
+        vision_movement=vision_movement,
+        require_visual_arrival=options.mode == "real" and not options.start_at_field,
+        single_target=bool(options.single_target),
     )
     runner = EngineRunner(engine, tick_interval_s=options.tick_interval_s)
     return RuntimeBundle(

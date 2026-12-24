@@ -6,6 +6,7 @@ from .diagnostics import (
     ControllerDiagnostics,
     DiagnosticResult,
 )
+from .observed import ControllerCommand, InstrumentedController
 from .movement import (
     CAMERA_KEYS,
     DIRECTION_KEYS,
@@ -20,11 +21,13 @@ __all__ = [
     "DIAGNOSTIC_ACTIONS",
     "ControlAction",
     "Controller",
+    "ControllerCommand",
     "ControllerDiagnostics",
     "ControllerError",
     "DIRECTION_KEYS",
     "DiagnosticResult",
     "FrameProgressFeedback",
+    "InstrumentedController",
     "MovementFeedbackResult",
     "MovementSupervisor",
     "PynputController",

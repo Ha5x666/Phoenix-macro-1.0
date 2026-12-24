@@ -100,6 +100,7 @@ class LiveVisionSession:
         )
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._pipeline: Any = None
         self._lock = threading.RLock()
         self._frame_index = 0
         self._capture_closed = False
@@ -229,13 +230,93 @@ class LiveVisionSession:
                 pass
         return snapshot
 
+    def _pipeline_error(self, code: str, detail: str) -> None:
+        self.last_error = detail
+        self.last_error_code = code
+        if self._on_error is not None:
+            try:
+                self._on_error(code, detail)
+            except Exception:
+                pass
+        self._stop_event.set()
+
+    def _pipeline_snapshot(self, snapshot: Any) -> None:
+        if self._stop_event.is_set() or snapshot.frame is None:
+            return
+        observations = list(snapshot.observations)
+        self._last_metrics = snapshot.metrics
+        self.last_metrics = snapshot.metrics or self.last_metrics
+        metrics = snapshot.metrics
+        self.selector.set_processing_latency_ms(snapshot.capture_ms + snapshot.process_ms)
+        cost_fn = anchor_cost(snapshot.frame.width / 2.0, snapshot.frame.height / 2.0)
+        selection = self.selector.select(
+            observations, snapshot.processed_at, cost_fn, current=None
+        )
+        self._frame_index = snapshot.frame_index
+        live_snapshot = LiveVisionSnapshot(
+            timestamp=snapshot.processed_at,
+            frame=snapshot.frame,
+            observations=observations,
+            proposed=selection.target,
+            frame_index=snapshot.frame_index,
+            capture_ok=True,
+            capture_fps=float(getattr(metrics, "capture_fps", 0.0) or 0.0),
+            process_fps=float(getattr(metrics, "process_fps", 0.0) or 0.0),
+            process_ms=float(getattr(metrics, "process_ms", 0.0) or 0.0),
+            missed_frames=int(snapshot.missed_frames or 0),
+            resolution=tuple(getattr(metrics, "resolution", None) or ()) or None,
+            template_count=int(getattr(metrics, "template_count", 0) or 0),
+            threshold=float(getattr(metrics, "threshold", 0.0) or 0.0),
+        )
+        self.last_snapshot = live_snapshot
+        self.last_error = None
+        self.last_error_code = None
+        with self._recorder_lock:
+            recorders = list(self._recorders)
+        for recorder in recorders:
+            try:
+                recorder.record_frame(
+                    frame_index=live_snapshot.frame_index,
+                    frame=live_snapshot.frame,
+                    observations=live_snapshot.observations,
+                    proposed=live_snapshot.proposed,
+                    timestamp=live_snapshot.timestamp,
+                    metrics=metrics,
+                )
+            except Exception:
+                pass
+        if self._on_snapshot is not None:
+            try:
+                self._on_snapshot(live_snapshot)
+            except Exception:
+                pass
+
     def _run(self) -> None:
-        while not self._stop_event.is_set():
-            snapshot = self.process_once()
-            if not snapshot.capture_ok:
-                break
-            if self._stop_event.wait(self.frame_interval_s):
-                break
+        from .pipeline import LatestFramePipeline
+
+        template_count = getattr(self.detector, "template_count", None)
+        if template_count is None:
+            template_count = len(self.catalog.token_order)
+        pipeline = LatestFramePipeline(
+            self.capture,
+            self.detector,
+            clock=self.clock,
+            capture_interval_s=self.frame_interval_s,
+            threshold=self.profile.confidence_threshold,
+            template_count=int(template_count),
+            on_snapshot=self._pipeline_snapshot,
+            on_error=self._pipeline_error,
+            stop_on_capture_error=True,
+        )
+        self.metrics = pipeline.metrics
+        self._pipeline = pipeline
+        pipeline.start()
+        try:
+            while not self._stop_event.is_set() and pipeline.is_running:
+                self._stop_event.wait(0.05)
+        finally:
+            pipeline.stop()
+            self._pipeline = None
 
     def start(self) -> None:
         with self._lock:

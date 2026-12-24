@@ -117,7 +117,17 @@ def add_common_runtime_args(parser: argparse.ArgumentParser) -> None:
         default=5000,
         help="real mode: time to switch to the game window before focus is required (default 5000 ms)",
     )
-    parser.add_argument("--tick-ms", type=positive_int, default=60, help="engine loop period in ms")
+    parser.add_argument(
+        "--start-at-field",
+        action="store_true",
+        help="test mode: start gathering on the current field without route navigation",
+    )
+    parser.add_argument(
+        "--single-target",
+        action="store_true",
+        help="test mode: stop after the first confirmed/unconfirmed collection result",
+    )
+    parser.add_argument("--tick-ms", type=positive_int, default=20, help="engine loop period in ms")
     parser.add_argument("--no-loop", action="store_true", help="do not loop recorded frames")
     parser.add_argument("--journal", default=None, help="JSONL journal path (default: logs/journal.jsonl)")
     parser.add_argument("--no-journal", action="store_true", help="disable JSONL journal file (memory only)")
@@ -150,6 +160,8 @@ def runtime_options_from_args(args: argparse.Namespace, mode: str) -> RuntimeOpt
         loop_frames=not bool(getattr(args, "no_loop", False)),
         journal_path=journal_path,
         focus_grace_s=float(getattr(args, "focus_grace_ms", 5000)) / 1000.0,
+        start_at_field=bool(getattr(args, "start_at_field", False)),
+        single_target=bool(getattr(args, "single_target", False)),
     )
 
 
@@ -197,7 +209,7 @@ def run_headless(args: argparse.Namespace, mode: str) -> int:
     started_at = time.monotonic()
     exit_code = 0
     try:
-        bundle.runner.start(profile)
+        bundle.runner.start(profile, start_at_field=options.start_at_field)
         observed_non_idle = False
         while True:
             time.sleep(0.03)

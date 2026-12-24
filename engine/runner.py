@@ -38,8 +38,8 @@ class EngineRunner:
         self._thread_lock = threading.RLock()
 
     # ------------------------------------------------------------------ public API
-    def start(self, profile: Profile | None = None) -> None:
-        self._submit("start", profile)
+    def start(self, profile: Profile | None = None, *, start_at_field: bool = False) -> None:
+        self._submit("start", (profile, bool(start_at_field)) if start_at_field else profile)
 
     def pause(self) -> None:
         self._submit("pause", None)
@@ -116,7 +116,10 @@ class EngineRunner:
                 return False
             try:
                 if command == "start":
-                    self.engine.start(payload)
+                    if isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[1], bool):
+                        self.engine.start(payload[0], start_at_field=payload[1])
+                    else:
+                        self.engine.start(payload)
                 elif command == "pause":
                     self.engine.pause()
                 elif command == "resume":
@@ -144,13 +147,18 @@ class EngineRunner:
             if self._shutdown.is_set():
                 break
             state = self.engine.state
+            tick_started = time.monotonic()
             if state in ACTIVE_STATES or state == SessionState.PAUSED:
                 try:
                     self.engine.tick()
                 except Exception:
                     # Engine.tick is designed not to raise, but keep the worker alive.
                     logger.exception("unexpected exception leaked from Engine.tick")
-            self._wake.wait(self.tick_interval_s)
+            elapsed = time.monotonic() - tick_started
+            # Fixed-rate scheduling without adding a full sleep after a slow CV tick.
+            wait_s = max(0.0, self.tick_interval_s - elapsed)
+            if wait_s > 0:
+                self._wake.wait(wait_s)
             self._wake.clear()
         # Best effort cleanup if shutdown happened during a session.
         try:

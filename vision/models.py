@@ -23,6 +23,7 @@ class Observation:
     confidence: float
     observed_at: float
     scale: float = 1.0  # template scale that produced the best match
+    track_id: int | None = None
 
     def __post_init__(self) -> None:
         x, y, width, height = self.bbox
@@ -33,6 +34,8 @@ class Observation:
         scale = float(self.scale)
         if scale <= 0 or not (scale < float("inf")):
             raise ValueError("observation scale must be a positive finite number")
+        if self.track_id is not None and (isinstance(self.track_id, bool) or not isinstance(self.track_id, int) or self.track_id < 1):
+            raise ValueError("observation track_id must be a positive integer or None")
 
     @property
     def center(self) -> tuple[float, float]:
@@ -44,7 +47,7 @@ class Observation:
         return self.bbox[2] * self.bbox[3]
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "token_type": self.token_type,
             "bbox": list(self.bbox),
             "center": [round(self.center[0], 1), round(self.center[1], 1)],
@@ -52,6 +55,9 @@ class Observation:
             "observed_at": round(float(self.observed_at), 4),
             "scale": round(float(self.scale), 4),
         }
+        if self.track_id is not None:
+            data["track_id"] = int(self.track_id)
+        return data
 
 
 @dataclass(frozen=True)

@@ -3,6 +3,7 @@
 from .engine import Engine
 from .events import EngineEvent, EventKind, EventSink
 from .live_vision import LiveVisionSession, LiveVisionSnapshot
+from .pipeline import LatestFramePipeline, PipelineSnapshot
 from .preflight import (
     PreflightCheck,
     RealModeReadiness,
@@ -25,8 +26,10 @@ __all__ = [
     "EventKind",
     "EventSink",
     "InvalidTransitionError",
+    "LatestFramePipeline",
     "LiveVisionSession",
     "LiveVisionSnapshot",
+    "PipelineSnapshot",
     "PreflightCheck",
     "RealModeReadiness",
     "SessionState",

@@ -189,11 +189,27 @@ class Translator:
         data = data or {}
         if kind in ("fault", "error"):
             return "error"
-        if kind in ("collect_unconfirmed", "waiting_for_focus", "target_lost"):
+        if kind in ("collect_unconfirmed", "waiting_for_focus", "target_lost", "movement_no_progress", "verify_pending"):
             return "warning"
         if kind == "stopped" and data.get("emergency"):
             return "warning"
         return "info"
+
+    def movement_reason(self, code: str | None) -> str:
+        key = f"movement.reason.{code}"
+        if code and key in self._table():
+            return self.t(key)
+        return self.t("movement_status.no_reason")
+
+    def calibration_status_text(self, movement: Any, roi: Any) -> str:
+        anchor = getattr(movement, "player_anchor", None)
+        if anchor is not None and len(anchor) >= 2:
+            anchor_text = self.t("calibration.anchor_set", x=float(anchor[0]), y=float(anchor[1]))
+        else:
+            anchor_text = self.t("calibration.anchor_unset")
+        roi_text = ",".join(f"{float(v):.2f}" for v in roi) if roi is not None else self.t("calibration.anchor_unset")
+        state = self.t("calibration.calibrated" if bool(getattr(movement, "calibrated", False)) else "calibration.uncalibrated")
+        return self.t("calibration.status", anchor=anchor_text, roi=roi_text, state=state)
 
     def preflight_text(self, check: Any) -> str:
         code = str(getattr(check, "code", ""))
@@ -407,6 +423,13 @@ class Translator:
             elif kind == "stopped":
                 if data.get("emergency"):
                     body = self.t("event.stopped_emergency", reason=self.reason_text(data.get("reason")))
+                elif data.get("single_target"):
+                    outcome = str(data.get("outcome", "unconfirmed"))
+                    outcome_key = f"event.outcome.{outcome}"
+                    body = self.t(
+                        "event.stopped_single_target",
+                        outcome=self.t(outcome_key) if outcome_key in self._table() else outcome,
+                    )
                 else:
                     body = self.t("event.stopped_user")
             elif kind == "fault":
@@ -417,6 +440,53 @@ class Translator:
                 body = self.t("event.focus_acquired")
             elif kind == "error":
                 body = self.t("event.error", message=getattr(event, "message", ""))
+            elif kind == "field_session_started":
+                field_id = str(data.get("field_id", ""))
+                body = self.t(
+                    "event.field_session_started",
+                    field=self.field_name(field_id, str(data.get("field_name") or field_id)),
+                )
+            elif kind == "controller_command":
+                action = str(data.get("action", "?"))
+                key = str(data.get("key") or data.get("button") or "")
+                phase = str(data.get("phase", ""))
+                duration = data.get("duration_ms")
+                duration_text = f" {float(duration):.1f} ms" if duration is not None else ""
+                body = self.t(
+                    "event.controller_command",
+                    action=action,
+                    key=key,
+                    phase=phase,
+                    duration=duration_text,
+                )
+            elif kind in ("movement_command", "movement_progress", "movement_no_progress", "target_reached"):
+                movement = data.get("movement") if isinstance(data.get("movement"), Mapping) else {}
+                distance = movement.get("distance")
+                distance_text = f"{float(distance):.1f}" if isinstance(distance, (int, float)) else "?"
+                keys_text = ", ".join(str(k) for k in (movement.get("keys") or data.get("keys") or [])) or self.t("value.none")
+                if kind == "movement_command":
+                    body = self.t(
+                        "event.movement_command",
+                        keys=keys_text,
+                        pulse_ms=int(data.get("pulse_ms", 0) or 0),
+                        distance=distance_text,
+                    )
+                elif kind == "movement_progress":
+                    body = self.t("event.movement_progress", distance=distance_text)
+                elif kind == "movement_no_progress":
+                    body = self.t("event.movement_no_progress", distance=distance_text)
+                else:
+                    body = self.t(
+                        "event.target_reached",
+                        target=self._target_summary(data.get("target")),
+                        distance=distance_text,
+                    )
+            elif kind == "verify_pending":
+                body = self.t(
+                    "event.verify_pending",
+                    absent=int(data.get("absent_frames", 0)),
+                    required=int(data.get("required_frames", 0)),
+                )
             else:
                 # Unknown internal event kinds are mapped to a generic localized line.
                 body = self.t("event.error", message=str(getattr(event, "message", kind)))

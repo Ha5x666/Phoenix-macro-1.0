@@ -25,6 +25,14 @@ class EventKind:
     ERROR = "error"
     WAITING_FOR_FOCUS = "waiting_for_focus"
     FOCUS_ACQUIRED = "focus_acquired"
+    # v0.2.3 movement / controller / strict verification events
+    FIELD_SESSION_STARTED = "field_session_started"
+    CONTROLLER_COMMAND = "controller_command"
+    MOVEMENT_COMMAND = "movement_command"
+    MOVEMENT_PROGRESS = "movement_progress"
+    MOVEMENT_NO_PROGRESS = "movement_no_progress"
+    TARGET_REACHED = "target_reached"
+    VERIFY_PENDING = "verify_pending"
 
 
 @dataclass(frozen=True)

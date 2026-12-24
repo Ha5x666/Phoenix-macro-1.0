@@ -34,6 +34,10 @@ class Candidate:
     def bbox(self) -> tuple[int, int, int, int]:
         return self.observation.bbox
 
+    @property
+    def track_id(self) -> int | None:
+        return getattr(self.observation, "track_id", None)
+
     def to_dict(self) -> dict:
         data = self.observation.to_dict()
         data["priority"] = self.priority
@@ -117,6 +121,24 @@ class TargetSelector:
         self.switch_margin = int(switch_margin)
         self.min_switch_interval_s = float(min_switch_interval_ms) / 1000.0
         self.match_radius_px = float(match_radius_px)
+        self.base_stale_after_s = float(stale_after_ms) / 1000.0
+        self.processing_latency_ms = 0.0
+        self.stale_margin_ms = 250.0
+
+    def set_processing_latency_ms(self, latency_ms: float) -> None:
+        """Account for real frame processing time without accepting old obs.
+
+        A freshly processed frame may take longer than ``stale_after_ms`` to
+        decode/detect; its observations are still fresh for the selection that
+        happens immediately after processing.  The effective stale window is
+        therefore the larger of the configured threshold and latency + margin.
+        Older tracked observations keep their original timestamps and expire.
+        """
+        self.processing_latency_ms = max(0.0, float(latency_ms))
+        self.stale_after_s = max(
+            self.base_stale_after_s,
+            (self.processing_latency_ms + self.stale_margin_ms) / 1000.0,
+        )
 
     def eligible(
         self,
@@ -160,6 +182,10 @@ class TargetSelector:
     def _same_target(self, a: Candidate, b: Candidate) -> bool:
         if a.token_type != b.token_type:
             return False
+        a_track = getattr(a, "track_id", None)
+        b_track = getattr(b, "track_id", None)
+        if a_track is not None and b_track is not None:
+            return int(a_track) == int(b_track)
         ax, ay = a.center
         bx, by = b.center
         return math.hypot(ax - bx, ay - by) <= self.match_radius_px

@@ -181,3 +181,29 @@
   - `gui --language ru_RU|en_US` (без изменений) и `--mode live_vision|real|...`.
 - Формат датасета для оценки: `{"images": [{"file": "frame.png", "objects": [{"token_type": "blue_bomb", "bbox": [x, y, w, h]}]}]}`; пути относительно JSON-файла.
 - `export_diagnostics_bundle()` (`telemetry/export.py`) и кнопка «Экспорт диагностики» сохраняют JSON с окружением, ограничениями, статистикой, метриками зрения и структурированным журналом.
+
+
+## 8. Настройки движения, ROI и тестовые режимы v0.2.3
+
+Секция `movement` профиля (старые профили без неё загружаются с `calibrated=false`):
+
+```json
+"movement": {
+  "calibrated": false,
+  "player_anchor": null,
+  "camera_heading": "screen_relative",
+  "arrive_radius_px": 70.0,
+  "arrive_confirm_frames": 2,
+  "pulse_ms": 180,
+  "max_pulses": 20,
+  "stuck_after_pulses": 5,
+  "min_progress_px": 4.0,
+  "approach_timeout_ms": 8000
+}
+```
+
+- `player_anchor`: нормированная точка положения персонажа на кадре `[x, y]` в `0..1`. Задаётся в GUI («Тесты и калибровка» → «Позиция персонажа») и подтверждается кнопкой «Применить калибровку» (`calibrated=true`). Без калибровки Real-режим не отправляет клавиши движения (`movement_uncalibrated`).
+- Screen-relative движение: цель левее/правее персонажа → A/D, выше/ниже → W/S (короткие импульсы `pulse_ms`). Прибытие подтверждается только `arrive_confirm_frames` последовательными свежими кадрами в радиусе `arrive_radius_px`; прогресс — уменьшение дистанции не меньше `min_progress_px`; отсутствие прогресса `stuck_after_pulses` импульсов или таймаут → `movement_stuck` с освобождением клавиш.
+- `detection.roi`: нормированный прямоугольник `[x,y,w,h]` области поиска токенов; `detection.exclude_regions`: список таких прямоугольников для исключения HUD/элементов интерфейса. Координаты наблюдений всегда возвращаются в пикселях полного кадра. `detection.tracking` (по умолчанию `true`) и `detection.full_scan_interval` (по умолчанию `10`) управляют трекингом: полное сканирование раз в N кадров, между ними локальный трекинг по `track_id`.
+- `verification.min_absence_frames`: в Real/vision-movement режиме эффективно не меньше 2 последовательных свежих кадров отсутствия цели с изменением сцены; иначе `verify_pending`/`collect_unconfirmed`.
+- Новые CLI-флаги: `--start-at-field` (сбор на текущем поле без навигации), `--single-target` (останов после первого результата сбора), `--tick-ms` по умолчанию 20. В Real-режиме маршрут без `arrival_landmark` отклоняется (`route_unverified`); завершение последовательности клавиш не считается прибытием.

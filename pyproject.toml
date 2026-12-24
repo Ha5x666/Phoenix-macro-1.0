@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "phoenix-bees-farm-macro"
-version = "0.2.2"
+version = "0.2.3"
 description = "Backend-first Bees Farm (Roblox) automation MVP: OpenCV vision, AI Gather priorities, navigation, safe controller and minimal PySide6 GUI"
 readme = "README.md"
 requires-python = ">=3.12"

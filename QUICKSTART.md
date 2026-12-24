@@ -33,6 +33,12 @@ chmod +x start.sh start.command
 
 Нужен Python 3.12+. Полная поддержка macOS/Linux пока не гарантируется (см. `docs/PLATFORMS.md`).
 
+## v0.2.3 — реальное перемещение и калибровка
+
+- В Real-режиме маршрут без визуального ориентира не запускается (`route_unverified`): завершение последовательности клавиш больше не считается прибытием.
+- Перед реальным сбором откройте «Тесты и калибровка», укажите позицию персонажа (x,y 0..1) и ROI (x,y,w,h 0..1), нажмите «Применить калибровку». Без калибровки перемещение запрещено. Кнопки «Тест перемещения», «Тест сбора одного токена», «Сбор на текущем поле» помогают проверить поведение по шагам; строка «Персонаж · Цель · Команда · Причина» показывает, что произошло.
+- Реальное перемещение и сбор в Roblox нужно проверить в разрешённой среде; синтетический бенчмарк: `python tools/benchmark_vision.py --roi`.
+
 ## Основные режимы
 
 - **Simulation** — безопасная проверка без Roblox и без ввода.
@@ -43,7 +49,7 @@ chmod +x start.sh start.command
 ## Полезные команды
 
 ```powershell
-python -m pytest -q          # 222 теста
+python -m pytest -q          # 239 тестов
 python -m engine.cli catalog # список полей и шаблонов
 python -m engine.cli probe --window-title "Roblox" --duration 15 --snapshot logs\probe.png
 python -m engine.cli probe --window-title "Roblox" --duration 15 --record-dir logs\diag_session --save-frames
@@ -52,6 +58,8 @@ python -m engine.cli controller-diagnostic --action sequence --sequence forward,
 python -m engine.cli calibrate-routes
 python -m engine.cli evaluate-vision --dataset dataset\labels.json --output logs\eval.json
 python -m engine.cli run --mode real --allow-real-input --window-title "Roblox" --duration 8
+# тестовые режимы без навигации (проверять в разрешённой среде):
+python -m engine.cli run --mode real --allow-real-input --window-title "Roblox" --start-at-field --single-target --duration 15
 ```
 
 Диагностическая сессия (`logs\diag_session` или `logs\diagnostics\session_*`) содержит `session.json`, `detections.jsonl`, `events.jsonl`, `journal.jsonl`; при сохранении кадров — `replay_frames\` (для Replay) и `annotated_frames\`.

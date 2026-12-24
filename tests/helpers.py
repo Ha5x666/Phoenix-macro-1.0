@@ -130,7 +130,14 @@ class ScriptedDetector:
             return items
         timestamp = float(frame.timestamp) if frame.timestamp is not None else time.monotonic()
         return [
-            Observation(item.token_type, item.bbox, item.confidence, timestamp)
+            Observation(
+                item.token_type,
+                item.bbox,
+                item.confidence,
+                timestamp,
+                scale=getattr(item, "scale", 1.0),
+                track_id=getattr(item, "track_id", None),
+            )
             for item in items
         ]
 

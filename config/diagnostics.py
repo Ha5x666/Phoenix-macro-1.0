@@ -10,19 +10,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from i18n import DEFAULT_LOCALE, Translator, normalize_locale
+
 from . import paths
 from .models import ConfigError
 
 REQUIRED_PACKAGES = ("PySide6", "cv2", "numpy", "mss")
 OPTIONAL_PACKAGES = ("pynput", "httpx")
-PACKAGE_LABELS = {
-    "PySide6": "PySide6 (GUI)",
-    "cv2": "OpenCV (cv2)",
-    "numpy": "NumPy",
-    "mss": "MSS (захват экрана)",
-    "pynput": "pynput (реальный ввод)",
-    "httpx": "HTTPX (Roblox API)",
-}
 
 
 def _package_version(module_name: str) -> str | None:
@@ -40,7 +34,7 @@ def _package_version(module_name: str) -> str | None:
             distribution = {"cv2": "opencv-python"}.get(module_name, module_name)
             version = metadata.version(distribution)
         except Exception:
-            version = "установлен"
+            version = "installed"
     return str(version)
 
 
@@ -75,21 +69,24 @@ class EnvironmentReport:
     def real_input_available(self) -> bool:
         return not self.missing_optional
 
-    @property
-    def limitations(self) -> list[str]:
+    def localized_limitations(self, translator: Translator) -> list[str]:
         items = [
-            "Реальные маршруты, клавиши и механика сбора в игре не подтверждены и требуют калибровки.",
-            "Точность распознавания на реальных кадрах не измерена; порог и масштабы предварительные.",
-            "Реальный ввод (Real) включается только в разрешённой среде и не обходит защиты Roblox.",
-            "Автоматический возврат к улью, инвентарь и переработка в MVP не реализованы.",
+            translator.t("limitation.unverified_game"),
+            translator.t("limitation.vision_unmeasured"),
+            translator.t("limitation.real_restricted"),
+            translator.t("limitation.no_auto_return"),
         ]
         if self.missing_optional:
-            labels = ", ".join(PACKAGE_LABELS.get(name, name) for name in self.missing_optional)
-            items.append(f"Недоступны функции: {labels}. Real-режим и API-адаптер могут быть ограничены.")
+            labels = ", ".join(translator.package_label(name) for name in self.missing_optional)
+            items.append(translator.t("limitation.missing_optional", packages=labels))
         if self.missing_required:
-            labels = ", ".join(PACKAGE_LABELS.get(name, name) for name in self.missing_required)
-            items.append(f"Отсутствуют обязательные зависимости: {labels}. Simulation может быть недоступен.")
+            labels = ", ".join(translator.package_label(name) for name in self.missing_required)
+            items.append(translator.t("limitation.missing_required", packages=labels))
         return items
+
+    @property
+    def limitations(self) -> list[str]:
+        return self.localized_limitations(Translator(DEFAULT_LOCALE))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -194,14 +191,32 @@ def save_last_mode(mode: str) -> None:
     _save_state(state)
 
 
+def get_language() -> str:
+    """Saved UI language; Russian is the default on first launch/invalid values."""
+    value = _load_state().get("language")
+    try:
+        return normalize_locale(value)
+    except ValueError:
+        return DEFAULT_LOCALE
+
+
+def save_language(locale: str) -> str:
+    normalized = normalize_locale(locale)
+    state = _load_state()
+    state["language"] = normalized
+    _save_state(state)
+    return normalized
+
+
 __all__ = [
     "EnvironmentReport",
     "OPTIONAL_PACKAGES",
-    "PACKAGE_LABELS",
     "REQUIRED_PACKAGES",
     "build_environment_report",
+    "get_language",
     "is_first_run",
     "last_mode",
     "mark_first_run_completed",
+    "save_language",
     "save_last_mode",
 ]

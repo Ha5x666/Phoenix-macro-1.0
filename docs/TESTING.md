@@ -29,10 +29,10 @@ python -m pytest -q tests/test_engine.py
 - В один файл упакованы `tests/`, `assets/`, `config/data/`, `profiles/`, `pyproject.toml`, пакеты проекта и зависимости (OpenCV, NumPy, PySide6, pytest, HTTPX, MSS, pynput).
 - При старте PyInstaller распаковывает архив в `%TEMP%\_MEI...`; тесты работают с этой временной копией, `.pytest_cache` в репозитории не создаётся (`-p no:cacheprovider`).
 - `pytest-timeout` в exe не включён; маркер `timeout` регистрируется как декларативный, чтобы не было предупреждений. В исходном запуске `pytest` плагин активен.
-- Проверено на Windows x64: финальная сборка `dist\phoenix-tests.exe -q` → **174 passed in 15.42s** (код 0), полное время с распаковкой ~20.9 с. Быстрый выборочный прогон `-q -k roblox_api` → 6 passed.
+- Проверено на Windows x64: финальная сборка `dist\phoenix-tests.exe -q` → **187 passed in 19.04s** (код 0), полное время с распаковкой ~27.7 с. Быстрый выборочный прогон `-q -k roblox_api` → 6 passed.
 - Exe не подписан; на других ОС требуется пересборка из `phoenix_tests.spec`.
 
-Результат исходного запуска на среде разработки (Windows, Python 3.14.5, зависимости из `requirements-dev.txt`): **174 passed** (около 16 с, включая полный цикл с реальным OpenCV). На других ОС см. [PLATFORMS.md](PLATFORMS.md).
+Результат исходного запуска на среде разработки (Windows, Python 3.14.5, зависимости из `requirements-dev.txt`): **187 passed** (около 20 с, включая полный цикл с реальным OpenCV). На других ОС см. [PLATFORMS.md](PLATFORMS.md).
 
 ## 2. Что покрыто тестами
 
@@ -56,7 +56,8 @@ python -m pytest -q tests/test_engine.py
 | `tests/test_paths_diagnostics.py` | пользовательские каталоги и `PHOENIX_*` override, посев профилей без перезаписи, поиск `assets/`, отчёт о зависимостях/ресурсах/ограничениях, состояние первого запуска/last_mode |
 | `tests/test_single_instance.py` | защита от второго экземпляра, повторный acquire, освобождение, context manager, нормализация имени |
 | `tests/test_run_entry.py` | `run.py`: GUI по умолчанию, проброс CLI-команд и опций, обработка `SystemExit`/исключений, наличие `start.bat`/spec/парсера новых режимов |
-| `tests/test_app.py` | `run_gui` offscreen smoke, первый запуск: отмена и принятие диалога, отметка состояния, создание логов/профилей |
+| `tests/test_app.py` | `run_gui` offscreen smoke, первый запуск: отмена и принятие диалога, отметка состояния, создание логов/профилей, сохранение языка из `--language` |
+| `tests/test_localization.py` | словари ru_RU/en_US: одинаковый набор ключей и плейсхолдеров, отсутствие русского в EN, переводы 50 токенов/полей/категорий/режимов/состояний, форматирование всех типов событий движка, локализация ошибок и ограничений, fallback языка |
 
 ## 3. Тестовые двойники
 

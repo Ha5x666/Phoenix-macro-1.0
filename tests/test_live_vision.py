@@ -81,20 +81,22 @@ def test_live_vision_respects_confidence_threshold(catalog: Catalog) -> None:
 
 def test_live_vision_reports_capture_unavailable_without_raising(catalog: Catalog) -> None:
     small, profile = _setup(catalog)
-    errors: list[str] = []
+    errors: list[tuple[str, str]] = []
     session = LiveVisionSession(
         catalog=small,
         profile=profile,
         capture=ScriptedCapture([make_frame()], available=False),
         detector=ScriptedDetector([[]]),
-        on_error=errors.append,
+        on_error=lambda code, detail: errors.append((code, detail)),
     )
     snapshot = session.process_once(now=2.0)
     assert snapshot.capture_ok is False
     assert snapshot.frame is None and snapshot.proposed is None
-    assert snapshot.error and "недоступен" in snapshot.error
-    assert errors == [snapshot.error]
+    assert snapshot.error_code == "capture_unavailable"
+    assert snapshot.error == "capture source is unavailable"
+    assert errors == [("capture_unavailable", "capture source is unavailable")]
     assert session.last_error == snapshot.error
+    assert session.last_error_code == "capture_unavailable"
 
 
 def test_live_vision_reports_detector_error_as_capture_failure(catalog: Catalog) -> None:
@@ -104,18 +106,19 @@ def test_live_vision_reports_detector_error_as_capture_failure(catalog: Catalog)
         def detect(self, frame):
             raise RuntimeError("detector exploded")
 
-    errors: list[str] = []
+    errors: list[tuple[str, str]] = []
     session = LiveVisionSession(
         catalog=small,
         profile=profile,
         capture=ScriptedCapture([make_frame()]),
         detector=BrokenDetector(),
-        on_error=errors.append,
+        on_error=lambda code, detail: errors.append((code, detail)),
     )
     snapshot = session.process_once(now=3.0)
     assert snapshot.capture_ok is False
-    assert "ошибка распознавания" in (snapshot.error or "")
-    assert errors and "detector exploded" in errors[0]
+    assert snapshot.error_code == "vision_error"
+    assert "detector exploded" in (snapshot.error or "")
+    assert errors and errors[0][0] == "vision_error" and "detector exploded" in errors[0][1]
 
 
 def test_live_vision_background_thread_start_and_stop(catalog: Catalog) -> None:
@@ -152,7 +155,7 @@ def test_live_vision_background_thread_start_and_stop(catalog: Catalog) -> None:
 def test_live_vision_background_thread_stops_on_capture_failure(catalog: Catalog) -> None:
     small, profile = _setup(catalog)
     snapshots: list[LiveVisionSnapshot] = []
-    errors: list[str] = []
+    errors: list[tuple[str, str]] = []
     session = LiveVisionSession(
         catalog=small,
         profile=profile,
@@ -160,7 +163,7 @@ def test_live_vision_background_thread_stops_on_capture_failure(catalog: Catalog
         detector=ScriptedDetector([[]]),
         frame_interval_s=0.01,
         on_snapshot=snapshots.append,
-        on_error=errors.append,
+        on_error=lambda code, detail: errors.append((code, detail)),
     )
     try:
         session.start()
@@ -168,9 +171,37 @@ def test_live_vision_background_thread_stops_on_capture_failure(catalog: Catalog
         while time.monotonic() < deadline and session.is_running:
             time.sleep(0.01)
         assert not session.is_running
-        assert errors and "недоступен" in errors[0]
+        assert errors and errors[0][0] == "capture_unavailable"
     finally:
         session.close()
+
+
+def test_live_vision_capture_grab_exception_uses_capture_error_code(catalog: Catalog) -> None:
+    small, profile = _setup(catalog)
+
+    class BrokenCapture:
+        def is_available(self):
+            return True
+
+        def grab(self):
+            raise RuntimeError("grab failed")
+
+        def close(self):
+            pass
+
+    errors: list[tuple[str, str]] = []
+    session = LiveVisionSession(
+        catalog=small,
+        profile=profile,
+        capture=BrokenCapture(),
+        detector=ScriptedDetector([[]]),
+        on_error=lambda code, detail: errors.append((code, detail)),
+    )
+    snapshot = session.process_once(now=4.0)
+    assert snapshot.capture_ok is False
+    assert snapshot.error_code == "capture_error"
+    assert "grab failed" in (snapshot.error or "")
+    assert errors and errors[0][0] == "capture_error"
 
 
 def test_live_vision_validates_inputs(catalog: Catalog) -> None:

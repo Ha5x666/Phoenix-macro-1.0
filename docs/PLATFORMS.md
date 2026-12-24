@@ -17,11 +17,12 @@
 - Фокус: заголовок foreground-окна должен содержать подстроку `--window-title` (например, `Roblox`). Если окно не в фокусе или API вернул пустой заголовок — `focus_lost` → безопасная остановка.
 - Захват: `--region left,top,width,height` или монитор по умолчанию (MSS monitor 1). При ошибке захвата — `capture_unavailable` → safe stop.
 - Ввод: только при `--allow-real-input`; pynput шлёт обычные OS-события клавиатуры/мыши. Удерживаемые клавиши отслеживаются и отпускаются при паузе/остановке/ошибке.
-- Проверено автоматически: `pytest` (174 теста), включая offscreen GUI (`QT_QPA_PLATFORM=offscreen`), fake-проверку Win32-логики через подмену `_foreground_title`, grace-период фокуса, безопасный `probe`, Live Vision, первый запуск, single-instance и `run.py`.
+- Проверено автоматически: `pytest` (187 тестов), включая offscreen GUI (`QT_QPA_PLATFORM=offscreen`), fake-проверку Win32-логики через подмену `_foreground_title`, grace-период фокуса, безопасный `probe`, Live Vision, первый запуск, single-instance, `run.py` и локализацию ru_RU/en_US.
+- Локализация проверена визуально по реальным скриншотам окна (Windows platform): русский интерфейс по умолчанию и английский, отсутствие обрезанных подписей; кириллица отображается корректно.
 - Реальное открытие окна GUI проверено в графической сессии Windows (окно `Phoenix Macro — Bees Farm MVP` создаётся и видно через EnumWindows) при запуске `run.py --mode simulate`.
 - `start.bat` проверен в Windows: находит `.venv`, проверяет зависимости и запускает GUI без консольного окна.
 - PyInstaller one-file сборка `PhoenixMacro.exe` (windowed, без консоли) проверена: `dist\PhoenixMacro.exe --mode simulate --skip-first-run --smoke-test-ms 2000` завершается кодом 0.
-- PyInstaller one-file сборка тест-раннера Windows проверена: `dist\phoenix-tests.exe -q` → 174 passed, код 0.
+- PyInstaller one-file сборка тест-раннера Windows проверена: `dist\phoenix-tests.exe -q` → 187 passed (19.04 с внутри exe), код 0.
 
 ### Чек-лист ручной проверки Windows (реальная среда/разрешённая игра)
 

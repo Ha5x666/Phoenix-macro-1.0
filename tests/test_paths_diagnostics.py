@@ -9,11 +9,14 @@ from config.diagnostics import (
     REQUIRED_PACKAGES,
     EnvironmentReport,
     build_environment_report,
+    get_language,
     is_first_run,
     last_mode,
     mark_first_run_completed,
+    save_language,
     save_last_mode,
 )
+from i18n import Translator
 from ui.first_run import format_first_run_html
 
 
@@ -76,6 +79,7 @@ def test_first_run_state_and_last_mode(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("PHOENIX_DATA_DIR", str(tmp_path / "state"))
     assert is_first_run() is True
     assert last_mode() is None
+    assert get_language() == "ru_RU"  # Russian is the default on first launch
     mark_first_run_completed()
     assert is_first_run() is False
     save_last_mode("live_vision")
@@ -84,6 +88,16 @@ def test_first_run_state_and_last_mode(monkeypatch, tmp_path: Path) -> None:
     assert last_mode() == "live_vision"
     raw = json.loads(paths.state_file_path().read_text(encoding="utf-8"))
     assert raw["first_run_completed"] is True and raw["last_mode"] == "live_vision"
+    assert save_language("en_US") == "en_US"
+    assert get_language() == "en_US"
+    raw = json.loads(paths.state_file_path().read_text(encoding="utf-8"))
+    assert raw["language"] == "en_US" and raw["last_mode"] == "live_vision"
+    assert save_language("ru") == "ru_RU"
+    assert get_language() == "ru_RU"
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError):
+        save_language("de_DE")
 
 
 def test_environment_report_contains_resources_dependencies_and_limitations(catalog: Catalog, monkeypatch, tmp_path: Path) -> None:
@@ -100,8 +114,11 @@ def test_environment_report_contains_resources_dependencies_and_limitations(cata
     data = report.to_dict()
     assert data["template_count"] == 50 and "limitations" in data and "packages" in data
     html = format_first_run_html(report)
-    assert "Simulation" in html and "50" in html and "Зависимости" in html
-    assert "Live Vision" in html and "Ограничения" in html
+    assert "Симуляция" in html and "50" in html and "Зависимости" in html
+    assert "Распознавание в реальном времени" in html and "Ограничения" in html
+    english_html = format_first_run_html(report, Translator("en_US"))
+    assert "Simulation" in english_html and "Live Vision" in english_html and "Dependencies" in english_html
+    assert "Найдено" not in english_html and "Симуляция" not in english_html
 
 
 def test_environment_report_reports_missing_dependencies() -> None:

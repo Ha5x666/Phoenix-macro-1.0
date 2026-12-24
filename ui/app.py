@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import time
 import traceback
@@ -13,12 +14,15 @@ from config import paths
 from config.catalog import Catalog
 from config.diagnostics import (
     build_environment_report,
+    get_language,
     is_first_run,
     mark_first_run_completed,
+    save_language,
 )
 from config.models import ConfigError, Profile
 from engine.runtime import RuntimeOptions, build_runtime
 from engine.single_instance import SingleInstanceLock
+from i18n import DEFAULT_LOCALE, Translator, normalize_locale
 from telemetry.logging_setup import configure_logging
 
 logger = logging.getLogger("phoenix.app")
@@ -59,16 +63,25 @@ def run_gui(
     skip_first_run: bool = False,
     smoke_test_ms: int = 0,
     single_instance: bool = True,
+    language: str | None = None,
     runtime_factory: Callable[[RuntimeOptions, Profile], Any] | None = None,
     live_vision_factory: Callable[..., Any] | None = None,
 ) -> int:
     log_path = Path(log_dir) if log_dir is not None else paths.default_logs_dir()
     configure_logging(verbose=verbose, log_dir=log_path, force=True)
     try:
+        if language is not None:
+            active_locale = save_language(normalize_locale(language))
+        else:
+            active_locale = get_language()
+    except ValueError:
+        active_locale = DEFAULT_LOCALE
+    loc = Translator(active_locale)
+    try:
         from PySide6.QtCore import QTimer
         from PySide6.QtWidgets import QApplication, QMessageBox
     except Exception as exc:  # pragma: no cover - depends on environment
-        print(f"PySide6 is not available: {exc}", file=sys.stderr)
+        print(loc.t("app.pyside_missing", error=str(exc)), file=sys.stderr)
         return 2
 
     app = QApplication.instance() or QApplication(sys.argv[:1])
@@ -77,15 +90,17 @@ def run_gui(
 
     lock: SingleInstanceLock | None = None
     if single_instance:
-        lock = SingleInstanceLock("PhoenixMacro_GUI")
+        # PHOENIX_INSTANCE_SUFFIX is reserved for test/smoke runs that must not
+        # collide with a user's already running normal instance.
+        suffix = os.environ.get("PHOENIX_INSTANCE_SUFFIX", "")[:32]
+        lock = SingleInstanceLock("PhoenixMacro_GUI" + suffix)
         if not lock.acquire():
             logger.warning("second GUI instance refused")
             try:
                 QMessageBox.information(
                     None,
                     "Phoenix Macro",
-                    "Приложение уже запущено. Закройте другое окно Phoenix Macro, чтобы не запускать "
-                    "несколько экземпляров движка одновременно.",
+                    loc.t("app.already_running"),
                 )
             except Exception:
                 pass
@@ -105,7 +120,7 @@ def run_gui(
         if not skip_first_run and is_first_run():
             from .first_run import FirstRunDialog
 
-            dialog = FirstRunDialog(report)
+            dialog = FirstRunDialog(report, loc)
             if dialog.exec() != FirstRunDialog.DialogCode.Accepted:
                 logger.info("first-run dialog cancelled by user")
                 return 0
@@ -131,6 +146,7 @@ def run_gui(
             live_vision_factory=live_factory,
             initial_options=options,
             environment_report=report,
+            translator=loc,
         )
         window.show()
         if smoke_test_ms > 0:
@@ -144,9 +160,12 @@ def run_gui(
         try:
             QMessageBox.critical(
                 None,
-                "Ошибка запуска Phoenix Macro",
-                "Не удалось запустить приложение:\n"
-                f"{exc}\n\nПодробности сохранены в журнале:\n{crash_path or (log_path / 'phoenix.log')}",
+                loc.t("app.fatal_title"),
+                loc.t(
+                    "app.fatal_message",
+                    message=str(exc),
+                    path=str(crash_path or (log_path / "phoenix.log")),
+                ),
             )
         except Exception:
             pass

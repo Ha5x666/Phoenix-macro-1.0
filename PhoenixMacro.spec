@@ -24,6 +24,7 @@ for package in (
     "navigation",
     "controller",
     "engine",
+    "i18n",
     "telemetry",
     "ui",
     "roblox_api",

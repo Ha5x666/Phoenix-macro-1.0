@@ -38,43 +38,24 @@ from PySide6.QtWidgets import (
 from capture.windows import WindowInfo, format_region, list_windows
 from config import paths
 from config.catalog import Catalog
-from config.diagnostics import EnvironmentReport, build_environment_report
+from config.diagnostics import (
+    EnvironmentReport,
+    build_environment_report,
+    save_language,
+)
 from config.models import ConfigError, Profile, TokenSetting, normalize_profile, validate_profile
 from config.profile_store import ProfileStore
 from engine.events import EngineEvent, EventKind
 from engine.live_vision import LiveVisionSession, LiveVisionSnapshot
 from engine.runtime import RuntimeBundle, RuntimeOptions
 from engine.states import ACTIVE_STATES, SessionState
+from i18n import DEFAULT_LOCALE, Translator, locale_display_name
 from vision.annotate import annotate_frame
 
 logger = logging.getLogger("phoenix.ui")
 
-MODE_TITLES = {
-    "simulate": "Simulation (синтетический мир)",
-    "replay": "Replay (записанные кадры)",
-    "live_vision": "Live Vision (наблюдение без ввода)",
-    "real": "Real (реальный ввод)",
-}
-MODE_HINTS = {
-    "simulate": "Simulation: безопасный синтетический мир. Проверяет навигацию, приоритеты, сбор и проверку результата без Roblox и без реального ввода.",
-    "replay": "Replay: воспроизведение сохранённых кадров из папки. Проверяет компьютерное зрение и выбор целей, никогда не отправляет реальный ввод.",
-    "live_vision": "Live Vision: захват выбранного окна/области и OpenCV. Показывает найденные токены и предлагаемую цель AI Gather. Команды управления НЕ отправляются.",
-    "real": "Real: реальное управление клавиатурой/мышью через pynput. Только для разрешённой тестовой среды. Нужно подтверждение и заголовок окна; при потере фокуса ввод прекращается.",
-}
-STATE_LABELS = {
-    SessionState.IDLE: "Ожидание",
-    SessionState.NAVIGATING: "Навигация к полю",
-    SessionState.FARMING: "Сбор на поле",
-    SessionState.TARGETING: "Выбор и приближение к цели",
-    SessionState.COLLECTING: "Сбор цели",
-    SessionState.VERIFYING: "Проверка результата",
-    SessionState.PAUSED: "Пауза",
-    SessionState.RECOVERING: "Восстановление",
-    SessionState.STOPPED: "Остановлено",
-}
-
 RuntimeFactory = Callable[[RuntimeOptions, Profile], RuntimeBundle]
-LiveVisionFactory = Callable[[Profile, RuntimeOptions, Callable[[LiveVisionSnapshot], None], Callable[[str], None]], LiveVisionSession]
+LiveVisionFactory = Callable[[Profile, RuntimeOptions, Callable[[LiveVisionSnapshot], None], Callable[[str, str], None]], LiveVisionSession]
 
 
 class _GuiBridge(QObject):
@@ -82,7 +63,7 @@ class _GuiBridge(QObject):
 
     engine_event = Signal(object)
     live_snapshot = Signal(object)
-    live_error = Signal(str)
+    live_error = Signal(str, str)
 
 
 class MainWindow(QMainWindow):
@@ -97,8 +78,10 @@ class MainWindow(QMainWindow):
         live_vision_factory: LiveVisionFactory | None = None,
         initial_options: RuntimeOptions | None = None,
         environment_report: EnvironmentReport | None = None,
+        translator: Translator | None = None,
     ) -> None:
         super().__init__()
+        self.loc = translator or Translator(DEFAULT_LOCALE)
         self.catalog = catalog
         self.profiles_dir = Path(profiles_dir)
         self.profiles_dir.mkdir(parents=True, exist_ok=True)
@@ -113,7 +96,7 @@ class MainWindow(QMainWindow):
         except ConfigError:
             profile = catalog.default_profile()
         self._base_profile = profile.copy()
-        self._mode = initial_mode if initial_mode in MODE_TITLES else "simulate"
+        self._mode = initial_mode if initial_mode in ("simulate", "replay", "live_vision", "real") else "simulate"
 
         self.bundle: RuntimeBundle | None = None
         self.engine: Any = None
@@ -121,13 +104,14 @@ class MainWindow(QMainWindow):
         self._engine_listener: Any = None
         self._start_pending = False
         self._live_session: LiveVisionSession | None = None
-        self._live_error: str | None = None
+        self._live_error: tuple[str, str] | None = None
         self._live_snapshot: LiveVisionSnapshot | None = None
         self._waiting_focus = False
         self._backend_error: str | None = None
         self._shutdown_done = False
         self._closing = False
         self._updating_profile_combo = False
+        self._updating_language_combo = False
         self._last_preview_key: tuple | None = None
         self._windows_by_title: dict[str, WindowInfo] = {}
         self._initial_region_text = (
@@ -142,15 +126,15 @@ class MainWindow(QMainWindow):
         self._bridge.live_snapshot.connect(self._on_live_snapshot)
         self._bridge.live_error.connect(self._on_live_error)
 
-        self.setWindowTitle("Phoenix Macro — Bees Farm MVP")
+        self.setMinimumSize(1120, 720)
         self.resize(1240, 820)
-
         self._build_ui()
-        self._apply_profile_to_widgets(self._base_profile)
         self._set_mode_combo(self._mode)
+        self._refresh_profile_combo(self._base_profile.name)
+        self._apply_profile_to_widgets(self._base_profile)
         self._refresh_windows(select_title=self._initial_options.window_title or "Roblox")
         self._apply_initial_options()
-        self._refresh_profile_combo(self._base_profile.name)
+        self._retranslate_ui()
         self._connect_dynamic_signals()
         self._mode_changed()
         self._environment_report = environment_report or self._safe_environment_report()
@@ -163,7 +147,7 @@ class MainWindow(QMainWindow):
         self._preview_timer.timeout.connect(self._tick_preview)
         self._preview_timer.start()
 
-    # ------------------------------------------------------------------ construction helpers
+    # ------------------------------------------------------------------ construction
     def _build_ui(self) -> None:
         root = QWidget(self)
         self.setCentralWidget(root)
@@ -175,101 +159,104 @@ class MainWindow(QMainWindow):
         left = QWidget(splitter)
         left_layout = QVBoxLayout(left)
 
-        profile_group = QGroupBox("Профиль и режим работы", left)
-        profile_layout = QGridLayout(profile_group)
-        profile_layout.addWidget(QLabel("Профиль:", profile_group), 0, 0)
-        self.profile_combo = QComboBox(profile_group)
+        self.profile_group = QGroupBox(left)
+        profile_layout = QGridLayout(self.profile_group)
+        self.profile_label = QLabel(self.profile_group)
+        profile_layout.addWidget(self.profile_label, 0, 0)
+        self.profile_combo = QComboBox(self.profile_group)
         self.profile_combo.setMinimumWidth(170)
         profile_layout.addWidget(self.profile_combo, 0, 1)
-        self.save_profile_button = QPushButton("Сохранить", profile_group)
-        self.save_profile_button.setToolTip("Сохранить текущие настройки в выбранный профиль")
-        self.save_as_button = QPushButton("Сохранить как…", profile_group)
+        self.save_profile_button = QPushButton(self.profile_group)
+        self.save_as_button = QPushButton(self.profile_group)
         profile_layout.addWidget(self.save_profile_button, 0, 2)
         profile_layout.addWidget(self.save_as_button, 0, 3)
 
-        profile_layout.addWidget(QLabel("Режим:", profile_group), 1, 0)
-        self.mode_combo = QComboBox(profile_group)
+        self.mode_label = QLabel(self.profile_group)
+        profile_layout.addWidget(self.mode_label, 1, 0)
+        self.mode_combo = QComboBox(self.profile_group)
         for key in ("simulate", "replay", "live_vision", "real"):
-            self.mode_combo.addItem(MODE_TITLES[key], key)
+            self.mode_combo.addItem("", key)
         profile_layout.addWidget(self.mode_combo, 1, 1, 1, 3)
 
-        self.mode_hint_label = QLabel(profile_group)
-        self.mode_hint_label.setWordWrap(True)
-        self.mode_hint_label.setStyleSheet("color: #444;")
-        profile_layout.addWidget(self.mode_hint_label, 2, 0, 1, 4)
+        self.language_label = QLabel(self.profile_group)
+        profile_layout.addWidget(self.language_label, 2, 0)
+        self.language_combo = QComboBox(self.profile_group)
+        self.language_combo.addItem("Русский (ru_RU)", "ru_RU")
+        self.language_combo.addItem("English (en_US)", "en_US")
+        profile_layout.addWidget(self.language_combo, 2, 1, 1, 3)
 
-        profile_layout.addWidget(QLabel("Окно (заголовок):", profile_group), 3, 0)
-        self.window_combo = QComboBox(profile_group)
+        self.mode_hint_label = QLabel(self.profile_group)
+        self.mode_hint_label.setWordWrap(True)
+        profile_layout.addWidget(self.mode_hint_label, 3, 0, 1, 4)
+
+        self.window_title_label = QLabel(self.profile_group)
+        profile_layout.addWidget(self.window_title_label, 4, 0)
+        self.window_combo = QComboBox(self.profile_group)
         self.window_combo.setEditable(True)
         self.window_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.window_combo.setToolTip("Заголовок/подстрока окна игры (например, Roblox). Для Live Vision задаёт область захвата, для Real — контроль фокуса.")
-        profile_layout.addWidget(self.window_combo, 3, 1, 1, 2)
-        self.refresh_windows_button = QPushButton("Найти окна", profile_group)
-        self.refresh_windows_button.setToolTip("Обновить список видимых окон (Windows/macOS; на Linux укажите область вручную)")
-        profile_layout.addWidget(self.refresh_windows_button, 3, 3)
+        profile_layout.addWidget(self.window_combo, 4, 1, 1, 2)
+        self.refresh_windows_button = QPushButton(self.profile_group)
+        profile_layout.addWidget(self.refresh_windows_button, 4, 3)
 
-        profile_layout.addWidget(QLabel("Область (left,top,width,height):", profile_group), 4, 0)
-        self.region_edit = QLineEdit(profile_group)
-        self.region_edit.setPlaceholderText("пусто = выбранное окно или весь экран")
-        profile_layout.addWidget(self.region_edit, 4, 1, 1, 3)
+        self.region_label = QLabel(self.profile_group)
+        profile_layout.addWidget(self.region_label, 5, 0)
+        self.region_edit = QLineEdit(self.profile_group)
+        profile_layout.addWidget(self.region_edit, 5, 1, 1, 3)
 
-        profile_layout.addWidget(QLabel("Кадры Replay (папка):", profile_group), 5, 0)
-        self.frames_edit = QLineEdit(profile_group)
-        self.frames_edit.setPlaceholderText("папка с PNG/JPG кадрами")
-        profile_layout.addWidget(self.frames_edit, 5, 1, 1, 2)
-        self.browse_frames_button = QPushButton("Обзор…", profile_group)
-        profile_layout.addWidget(self.browse_frames_button, 5, 3)
+        self.frames_label = QLabel(self.profile_group)
+        profile_layout.addWidget(self.frames_label, 6, 0)
+        self.frames_edit = QLineEdit(self.profile_group)
+        profile_layout.addWidget(self.frames_edit, 6, 1, 1, 2)
+        self.browse_frames_button = QPushButton(self.profile_group)
+        profile_layout.addWidget(self.browse_frames_button, 6, 3)
 
-        self.real_consent_check = QCheckBox(
-            "Подтверждаю: автоматизация разрешена правилами игры/платформы (только разрешённая среда)",
-            profile_group,
-        )
-        profile_layout.addWidget(self.real_consent_check, 6, 0, 1, 4)
+        self.real_consent_check = QCheckBox(self.profile_group)
+        profile_layout.addWidget(self.real_consent_check, 7, 0, 1, 4)
 
-        profile_layout.addWidget(QLabel("Порог OpenCV:", profile_group), 7, 0)
-        self.threshold_spin = QDoubleSpinBox(profile_group)
+        self.threshold_label = QLabel(self.profile_group)
+        profile_layout.addWidget(self.threshold_label, 8, 0)
+        self.threshold_spin = QDoubleSpinBox(self.profile_group)
         self.threshold_spin.setRange(0.50, 1.00)
         self.threshold_spin.setSingleStep(0.01)
         self.threshold_spin.setDecimals(2)
         self.threshold_spin.setValue(self._base_profile.confidence_threshold)
-        self.threshold_spin.setToolTip("Минимальная уверенность распознавания (0.50–1.00). Применяется при следующем запуске.")
-        profile_layout.addWidget(self.threshold_spin, 7, 1)
-        threshold_hint = QLabel("применяется при следующем запуске", profile_group)
-        threshold_hint.setStyleSheet("color: #666;")
-        profile_layout.addWidget(threshold_hint, 7, 2, 1, 2)
-        left_layout.addWidget(profile_group)
+        profile_layout.addWidget(self.threshold_spin, 8, 1)
+        self.threshold_hint_label = QLabel(self.profile_group)
+        profile_layout.addWidget(self.threshold_hint_label, 8, 2, 1, 2)
+        left_layout.addWidget(self.profile_group)
 
-        field_group = QGroupBox("Поле и перемещение", left)
-        field_layout = QVBoxLayout(field_group)
+        self.field_group = QGroupBox(left)
+        field_layout = QVBoxLayout(self.field_group)
         field_row = QHBoxLayout()
-        field_row.addWidget(QLabel("Целевое поле:", field_group))
-        self.field_combo = QComboBox(field_group)
+        self.target_field_label = QLabel(self.field_group)
+        field_row.addWidget(self.target_field_label)
+        self.field_combo = QComboBox(self.field_group)
         for field_id in self.catalog.field_order:
-            self.field_combo.addItem(self.catalog.fields[field_id].name, field_id)
+            self.field_combo.addItem("", field_id)
         field_row.addWidget(self.field_combo, 1)
         field_layout.addLayout(field_row)
-        self.cannon_check = QCheckBox("Использовать пушку (если маршрут настроен)", field_group)
+        self.cannon_check = QCheckBox(self.field_group)
         field_layout.addWidget(self.cannon_check)
-        left_layout.addWidget(field_group)
+        left_layout.addWidget(self.field_group)
 
-        tokens_group = QGroupBox("Токены: включение и приоритеты", left)
-        tokens_layout = QVBoxLayout(tokens_group)
-        self.token_table = QTableWidget(len(self.catalog.token_order), 4, tokens_group)
-        self.token_table.setHorizontalHeaderLabels(["Токен", "Категория", "Собирать", "Приоритет"])
+        self.tokens_group = QGroupBox(left)
+        tokens_layout = QVBoxLayout(self.tokens_group)
+        self.token_table = QTableWidget(len(self.catalog.token_order), 4, self.tokens_group)
         self.token_table.verticalHeader().setVisible(False)
         self.token_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.token_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         header = self.token_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.token_table.setColumnWidth(1, 130)
         for row, token_id in enumerate(self.catalog.token_order):
             definition = self.catalog.tokens[token_id]
-            name_item = QTableWidgetItem(definition.label)
+            name_item = QTableWidgetItem("")
             name_item.setToolTip(f"{token_id} · {definition.asset_path}")
             self.token_table.setItem(row, 0, name_item)
-            self.token_table.setItem(row, 1, QTableWidgetItem(definition.category))
+            self.token_table.setItem(row, 1, QTableWidgetItem(""))
             check = QCheckBox(self.token_table)
             check.setChecked(True)
             self.token_table.setCellWidget(row, 2, check)
@@ -280,18 +267,18 @@ class MainWindow(QMainWindow):
             self._enabled_checks[token_id] = check
             self._priority_spins[token_id] = spin
         tokens_layout.addWidget(self.token_table)
-        left_layout.addWidget(tokens_group, 1)
+        left_layout.addWidget(self.tokens_group, 1)
 
-        # ======================= right panel: controls, status, preview, log
+        # ======================= right panel
         right = QWidget(splitter)
         right_layout = QVBoxLayout(right)
 
         buttons = QHBoxLayout()
-        self.start_button = QPushButton("Старт", right)
-        self.pause_button = QPushButton("Пауза", right)
-        self.resume_button = QPushButton("Продолжить", right)
-        self.stop_button = QPushButton("Стоп", right)
-        self.emergency_button = QPushButton("Аварийная остановка", right)
+        self.start_button = QPushButton(right)
+        self.pause_button = QPushButton(right)
+        self.resume_button = QPushButton(right)
+        self.stop_button = QPushButton(right)
+        self.emergency_button = QPushButton(right)
         self.emergency_button.setStyleSheet("QPushButton { color: #b00020; font-weight: bold; }")
         for button in (
             self.start_button,
@@ -303,71 +290,76 @@ class MainWindow(QMainWindow):
             buttons.addWidget(button)
         right_layout.addLayout(buttons)
 
-        state_group = QGroupBox("Состояние движка и backend", right)
-        state_layout = QGridLayout(state_group)
-        self.status_label = QLabel(state_group)
+        self.state_group = QGroupBox(right)
+        state_layout = QGridLayout(self.state_group)
+        self.status_label = QLabel(self.state_group)
+        self.status_label.setWordWrap(True)
         font = self.status_label.font()
         font.setBold(True)
         font.setPointSize(font.pointSize() + 1)
         self.status_label.setFont(font)
         state_layout.addWidget(self.status_label, 0, 0, 1, 2)
-        self.capture_state_label = QLabel("Захват: неактивен", state_group)
-        self.backend_state_label = QLabel("Backend: готов", state_group)
+        self.capture_state_label = QLabel(self.state_group)
+        self.backend_state_label = QLabel(self.state_group)
+        self.capture_state_label.setWordWrap(True)
+        self.backend_state_label.setWordWrap(True)
         state_layout.addWidget(self.capture_state_label, 1, 0)
         state_layout.addWidget(self.backend_state_label, 1, 1)
-        self.mode_info_label = QLabel("Режим: —", state_group)
-        self.field_info_label = QLabel("Поле: —", state_group)
-        self.route_info_label = QLabel("Маршрут: —", state_group)
-        self.target_info_label = QLabel("Текущая цель: —", state_group)
+        self.mode_info_label = QLabel(self.state_group)
+        self.field_info_label = QLabel(self.state_group)
+        self.route_info_label = QLabel(self.state_group)
+        self.target_info_label = QLabel(self.state_group)
+        for label in (self.mode_info_label, self.field_info_label, self.route_info_label, self.target_info_label):
+            label.setWordWrap(True)
         state_layout.addWidget(self.mode_info_label, 2, 0)
         state_layout.addWidget(self.field_info_label, 2, 1)
         state_layout.addWidget(self.route_info_label, 3, 0)
         state_layout.addWidget(self.target_info_label, 3, 1)
-        self.stats_label = QLabel(state_group)
+        self.stats_label = QLabel(self.state_group)
         self.stats_label.setWordWrap(True)
         state_layout.addWidget(self.stats_label, 4, 0, 1, 2)
-        self.templates_info_label = QLabel(state_group)
+        self.templates_info_label = QLabel(self.state_group)
         self.templates_info_label.setWordWrap(True)
-        self.templates_info_label.setStyleSheet("color: #555;")
         state_layout.addWidget(self.templates_info_label, 5, 0, 1, 2)
-        right_layout.addWidget(state_group)
+        right_layout.addWidget(self.state_group)
 
-        preview_group = QGroupBox("Компьютерное зрение", right)
-        preview_layout = QVBoxLayout(preview_group)
+        self.preview_group = QGroupBox(right)
+        preview_layout = QVBoxLayout(self.preview_group)
         preview_header = QHBoxLayout()
-        preview_header.addWidget(QLabel("Предпросмотр захватываемого изображения:", preview_group))
+        self.preview_header_label = QLabel(self.preview_group)
+        preview_header.addWidget(self.preview_header_label)
         preview_header.addStretch(1)
-        self.objects_count_label = QLabel("Найдено: 0", preview_group)
+        self.objects_count_label = QLabel(self.preview_group)
         preview_header.addWidget(self.objects_count_label)
         preview_layout.addLayout(preview_header)
-        self.preview_label = QLabel("Предпросмотр появится после запуска захвата", preview_group)
+        self.preview_label = QLabel(self.preview_group)
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview_label.setMinimumSize(320, 190)
         self.preview_label.setMaximumHeight(250)
         self.preview_label.setStyleSheet("background-color: #111; color: #bbb;")
         preview_layout.addWidget(self.preview_label)
-        right_layout.addWidget(preview_group)
+        right_layout.addWidget(self.preview_group)
 
-        objects_group = QGroupBox("Обнаруженные объекты (тип, координаты, уверенность)", right)
-        objects_layout = QVBoxLayout(objects_group)
-        self.objects_list = QListWidget(objects_group)
+        self.objects_group = QGroupBox(right)
+        objects_layout = QVBoxLayout(self.objects_group)
+        self.objects_list = QListWidget(self.objects_group)
         self.objects_list.setMaximumHeight(95)
         objects_layout.addWidget(self.objects_list)
-        right_layout.addWidget(objects_group)
+        right_layout.addWidget(self.objects_group)
 
-        log_group = QGroupBox("Журнал событий и ошибок", right)
-        log_layout = QVBoxLayout(log_group)
-        self.journal_view = QPlainTextEdit(log_group)
+        self.log_group = QGroupBox(right)
+        log_layout = QVBoxLayout(self.log_group)
+        self.journal_view = QPlainTextEdit(self.log_group)
         self.journal_view.setReadOnly(True)
         self.journal_view.setMaximumBlockCount(1000)
         log_layout.addWidget(self.journal_view)
-        right_layout.addWidget(log_group, 1)
+        right_layout.addWidget(self.log_group, 1)
 
         splitter.addWidget(left)
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([520, 720])
+        splitter.setSizes([570, 720])
 
     def _connect_dynamic_signals(self) -> None:
         self.start_button.clicked.connect(self._start_clicked)
@@ -377,8 +369,9 @@ class MainWindow(QMainWindow):
         self.emergency_button.clicked.connect(self._emergency_clicked)
         self.save_profile_button.clicked.connect(self._save_profile_clicked)
         self.save_as_button.clicked.connect(self._save_profile_dialog)
-        self.profile_combo.currentTextChanged.connect(self._on_profile_combo_changed)
+        self.profile_combo.currentIndexChanged.connect(self._on_profile_combo_changed)
         self.mode_combo.currentIndexChanged.connect(self._mode_changed)
+        self.language_combo.currentIndexChanged.connect(self._on_language_changed)
         self.window_combo.currentTextChanged.connect(self._on_window_title_changed)
         self.refresh_windows_button.clicked.connect(self._refresh_windows_clicked)
         self.browse_frames_button.clicked.connect(self._browse_frames_clicked)
@@ -407,18 +400,173 @@ class MainWindow(QMainWindow):
             )
 
     def _log_startup_info(self) -> None:
+        loc = self.loc
         report = self._environment_report
         mode = self._current_mode()
-        self._append_journal("Phoenix Macro запущен. Режим по умолчанию: Simulation (без реального ввода).")
-        self._append_journal(f"Ресурсы: {report.template_count} шаблонов токенов, {report.field_count} полей; {report.assets_dir}")
-        missing_required = ", ".join(report.missing_required) if report.missing_required else "нет"
-        missing_optional = ", ".join(report.missing_optional) if report.missing_optional else "нет"
-        self._append_journal(f"Зависимости: обязательные отсутствуют: {missing_required}; опциональные отсутствуют: {missing_optional}")
-        for limitation in report.limitations:
-            self._append_journal(f"Ограничение: {limitation}")
-        self._append_journal(f"Профили: {self.profiles_dir}; журналы: {report.logs_dir}")
+        self._append_journal(loc.t("log.started"))
+        self._append_journal(
+            loc.t(
+                "log.resources",
+                templates=report.template_count,
+                fields=report.field_count,
+                path=report.assets_dir,
+            )
+        )
+        missing_required = (
+            ", ".join(loc.package_label(name) for name in report.missing_required)
+            if report.missing_required
+            else loc.t("log.none")
+        )
+        missing_optional = (
+            ", ".join(loc.package_label(name) for name in report.missing_optional)
+            if report.missing_optional
+            else loc.t("log.none")
+        )
+        self._append_journal(
+            loc.t(
+                "log.dependencies",
+                required=missing_required,
+                optional=missing_optional,
+            )
+        )
+        for limitation in report.localized_limitations(loc):
+            self._append_journal(loc.t("log.limitation", text=limitation))
+        self._append_journal(
+            loc.t("log.profiles_logs", profiles=self.profiles_dir, logs=report.logs_dir)
+        )
         if mode != "simulate":
-            self._append_journal(f"Выбран режим: {MODE_TITLES[mode]}")
+            self._append_journal(loc.t("log.mode_selected", mode=loc.mode_title(mode)))
+
+    # ------------------------------------------------------------------ localization
+    def _retranslate_ui(self) -> None:
+        loc = self.loc
+        self.setWindowTitle(loc.t("app.window_title"))
+        self.profile_group.setTitle(loc.t("group.profile_mode"))
+        self.profile_label.setText(loc.t("label.profile"))
+        self.save_profile_button.setText(loc.t("button.save"))
+        self.save_profile_button.setToolTip(loc.t("tooltip.save_profile"))
+        self.save_as_button.setText(loc.t("button.save_as"))
+        self.mode_label.setText(loc.t("label.mode"))
+        self.language_label.setText(loc.t("label.language"))
+        self.language_combo.setToolTip(loc.t("tooltip.language"))
+        self.window_title_label.setText(loc.t("label.window_title"))
+        self.window_combo.setToolTip(loc.t("tooltip.window_combo"))
+        self.refresh_windows_button.setText(loc.t("button.find_windows"))
+        self.refresh_windows_button.setToolTip(loc.t("tooltip.find_windows"))
+        self.region_label.setText(loc.t("label.region"))
+        self.region_edit.setPlaceholderText(loc.t("placeholder.region"))
+        self.frames_label.setText(loc.t("label.frames_dir"))
+        self.frames_edit.setPlaceholderText(loc.t("placeholder.frames_dir"))
+        self.browse_frames_button.setText(loc.t("button.browse"))
+        self.real_consent_check.setText(loc.t("checkbox.real_consent"))
+        self.real_consent_check.setToolTip(loc.t("tooltip.real_consent"))
+        self.threshold_label.setText(loc.t("label.cv_threshold"))
+        self.threshold_spin.setToolTip(loc.t("tooltip.threshold"))
+        self.threshold_hint_label.setText(loc.t("hint.applies_next_run"))
+
+        self.field_group.setTitle(loc.t("group.field_movement"))
+        self.target_field_label.setText(loc.t("label.target_field"))
+        self.cannon_check.setText(loc.t("checkbox.cannon"))
+        self.tokens_group.setTitle(loc.t("group.tokens"))
+        self.token_table.setHorizontalHeaderLabels(
+            [loc.t("table.token"), loc.t("table.category"), loc.t("table.collect"), loc.t("table.priority")]
+        )
+
+        # Mode and field combo item texts keep internal ids in itemData.
+        for index in range(self.mode_combo.count()):
+            mode = str(self.mode_combo.itemData(index))
+            self.mode_combo.setItemText(index, loc.mode_title(mode))
+        self.mode_hint_label.setText(loc.mode_hint(self._current_mode()))
+
+        for index in range(self.field_combo.count()):
+            field_id = str(self.field_combo.itemData(index))
+            fallback = self.catalog.fields[field_id].name if field_id in self.catalog.fields else field_id
+            self.field_combo.setItemText(index, loc.field_name(field_id, fallback))
+
+        # Token names/categories are display data only; ids stay in the profile.
+        for row, token_id in enumerate(self.catalog.token_order):
+            definition = self.catalog.tokens[token_id]
+            name_item = self.token_table.item(row, 0)
+            if name_item is not None:
+                name_item.setText(loc.token_name(token_id))
+                name_item.setToolTip(f"{token_id} · {definition.asset_path}")
+            category_item = self.token_table.item(row, 1)
+            if category_item is not None:
+                category_item.setText(loc.category_name(definition.category))
+
+        # Profile combo items keep the profile filename stem in itemData.
+        for index in range(self.profile_combo.count()):
+            name = self.profile_combo.itemData(index)
+            if name:
+                self.profile_combo.setItemText(index, loc.profile_display_name(str(name)))
+
+        self._updating_language_combo = True
+        self.language_combo.blockSignals(True)
+        lang_index = self.language_combo.findData(loc.locale)
+        if lang_index >= 0:
+            self.language_combo.setCurrentIndex(lang_index)
+        self.language_combo.blockSignals(False)
+        self._updating_language_combo = False
+
+        self.start_button.setText(loc.t("button.start"))
+        self.pause_button.setText(loc.t("button.pause"))
+        self.resume_button.setText(loc.t("button.resume"))
+        self.stop_button.setText(loc.t("button.stop"))
+        self.emergency_button.setText(loc.t("button.emergency"))
+
+        self.state_group.setTitle(loc.t("group.engine_state"))
+        self.preview_group.setTitle(loc.t("group.computer_vision"))
+        self.preview_header_label.setText(loc.t("label.preview"))
+        self.objects_group.setTitle(loc.t("group.objects"))
+        self.log_group.setTitle(loc.t("group.journal"))
+        if self.preview_label.pixmap() is None or self.preview_label.pixmap().isNull():
+            self.preview_label.setText(
+                loc.t("preview.live_starting")
+                if self._live_session is not None
+                else loc.t("preview.placeholder")
+            )
+        self._update_found_count(self.objects_list.count())
+        self._update_templates_info()
+        self._on_field_changed()
+        self.mode_info_label.setText(loc.t("label.mode_info", value=loc.mode_title(self._current_mode())))
+
+    def _on_language_changed(self, index: int) -> None:
+        if self._updating_language_combo or self._closing:
+            return
+        locale = self.language_combo.itemData(index)
+        if not locale or locale == self.loc.locale:
+            return
+        if not self._config_controls_enabled():
+            self._updating_language_combo = True
+            previous = self.language_combo.findData(self.loc.locale)
+            self.language_combo.blockSignals(True)
+            if previous >= 0:
+                self.language_combo.setCurrentIndex(previous)
+            self.language_combo.blockSignals(False)
+            self._updating_language_combo = False
+            return
+        try:
+            self.loc.set_locale(str(locale))
+            save_language(str(locale))
+        except (ValueError, OSError) as exc:
+            self._show_error(self.loc.t("title.error_settings"), str(exc))
+            return
+        # Clear language-specific dynamic views so no mixed-language lines remain.
+        self._objects_list_clear()
+        self.preview_label.setPixmap(QPixmap())
+        self._last_preview_key = None
+        self.journal_view.clear()
+        self.route_info_label.setText(self.loc.t("label.route_info", value=self.loc.t("value.none")))
+        self.target_info_label.setText(
+            self.loc.t(
+                "label.proposed_target" if self._current_mode() == "live_vision" else "label.target_info",
+                value=self.loc.t("value.none"),
+            )
+        )
+        self._retranslate_ui()
+        self._append_journal(self.loc.t("log.language_changed", language=locale_display_name(self.loc.locale)))
+        self._update_status()
+        self._update_controls()
 
     # ------------------------------------------------------------------ initial options/mode/windows
     def _set_mode_combo(self, mode: str) -> None:
@@ -426,7 +574,7 @@ class MainWindow(QMainWindow):
         self.mode_combo.blockSignals(True)
         self.mode_combo.setCurrentIndex(index if index >= 0 else 0)
         self.mode_combo.blockSignals(False)
-        self._mode = self.mode_combo.currentData() or "simulate"
+        self._mode = str(self.mode_combo.currentData() or "simulate")
 
     def _apply_initial_options(self) -> None:
         opts = self._initial_options
@@ -437,7 +585,7 @@ class MainWindow(QMainWindow):
 
     def _current_mode(self) -> str:
         data = self.mode_combo.currentData() if hasattr(self, "mode_combo") else self._mode
-        return str(data) if data in MODE_TITLES else "simulate"
+        return str(data) if data in ("simulate", "replay", "live_vision", "real") else "simulate"
 
     def _refresh_windows(self, select_title: str | None = None, *, populate_region: bool = False) -> None:
         current = (select_title or self.window_combo.currentText()).strip() or "Roblox"
@@ -475,12 +623,18 @@ class MainWindow(QMainWindow):
 
     def _refresh_windows_clicked(self) -> None:
         self._refresh_windows(populate_region=True)
-        self._append_journal(f"Найдено окон: {len(self._windows_by_title)}. Выбрано: {self.window_combo.currentText() or '—'}")
+        self._append_journal(
+            self.loc.t(
+                "log.windows_found",
+                count=len(self._windows_by_title),
+                title=self.window_combo.currentText() or self.loc.t("value.none"),
+            )
+        )
         self._update_controls()
 
     def _browse_frames_clicked(self) -> None:
         start_dir = self.frames_edit.text().strip() or str(Path.cwd())
-        directory = QFileDialog.getExistingDirectory(self, "Выберите папку с кадрами для Replay", start_dir)
+        directory = QFileDialog.getExistingDirectory(self, self.loc.t("dialog.choose_frames"), start_dir)
         if directory:
             self.frames_edit.setText(directory)
             self._update_controls()
@@ -518,7 +672,8 @@ class MainWindow(QMainWindow):
 
     def _refresh_profile_combo(self, selected_name: str | None = None) -> None:
         names = [Path(name).stem for name in self._store.list_profiles()]
-        selected = selected_name or self._base_profile.name
+        selected = selected_name or self.profile_combo.currentData() or self._base_profile.name
+        selected = str(selected)
         if selected and selected not in names:
             names.insert(0, selected)
         if not names:
@@ -526,23 +681,26 @@ class MainWindow(QMainWindow):
         self._updating_profile_combo = True
         self.profile_combo.blockSignals(True)
         self.profile_combo.clear()
-        self.profile_combo.addItems(names)
-        self.profile_combo.setCurrentText(selected if selected in names else names[0])
+        for name in names:
+            self.profile_combo.addItem(self.loc.profile_display_name(name), name)
+        index = self.profile_combo.findData(selected)
+        self.profile_combo.setCurrentIndex(index if index >= 0 else 0)
         self.profile_combo.blockSignals(False)
         self._updating_profile_combo = False
 
-    def _on_profile_combo_changed(self, name: str) -> None:
+    def _on_profile_combo_changed(self, _index: int) -> None:
         if self._updating_profile_combo or self._closing:
             return
-        name = name.strip()
+        name = self.profile_combo.currentData()
         if not name or not self._config_controls_enabled():
             return
-        if not (self.profiles_dir / f"{name}.json").is_file():
-            return
-        self._load_profile_from(self.profiles_dir / f"{name}.json")
+        name = str(name)
+        candidate = self.profiles_dir / f"{name}.json"
+        if candidate.is_file():
+            self._load_profile_from(candidate)
 
     def _save_profile_clicked(self) -> None:
-        name = self.profile_combo.currentText().strip()
+        name = self.profile_combo.currentData()
         if not name:
             self._save_profile_dialog()
             return
@@ -550,7 +708,9 @@ class MainWindow(QMainWindow):
 
     def _save_profile_dialog(self) -> None:
         default = self.profiles_dir / f"{self._base_profile.name or 'profile'}.json"
-        path, _ = QFileDialog.getSaveFileName(self, "Сохранить профиль", str(default), "JSON (*.json)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, self.loc.t("dialog.save_profile"), str(default), "JSON (*.json)"
+        )
         if path:
             self._save_profile_to(path)
 
@@ -564,34 +724,41 @@ class MainWindow(QMainWindow):
             profile = validate_profile(normalize_profile(profile, self.catalog), self.catalog)
             saved = self._store.save(profile, str(target))
         except (ConfigError, OSError, ValueError) as exc:
-            self._show_error("Ошибка сохранения профиля", str(exc))
+            self._show_error(self.loc.t("title.error_save_profile"), self.loc.error_message(exc))
             return False
         self._base_profile = profile.copy()
-        selected = profile.name if saved.parent.resolve() == self.profiles_dir.resolve() else self.profile_combo.currentText()
+        selected = profile.name if saved.parent.resolve() == self.profiles_dir.resolve() else str(
+            self.profile_combo.currentData() or profile.name
+        )
         self._refresh_profile_combo(selected)
-        self._append_journal(f"Профиль сохранён: {saved}")
+        self._append_journal(self.loc.t("log.profile_saved", path=str(saved)))
         return True
 
     def _load_profile_from(self, path: str | Path) -> bool:
         try:
             loaded = self._store.load_file(Path(path))
         except (ConfigError, OSError, ValueError) as exc:
-            self._show_error("Ошибка загрузки профиля", str(exc))
+            self._show_error(self.loc.t("title.error_load_profile"), self.loc.error_message(exc))
             return False
         self._apply_profile_to_widgets(loaded)
         if Path(path).resolve().parent == self.profiles_dir.resolve():
             self._refresh_profile_combo(loaded.name)
-        self._append_journal(f"Профиль загружен: {path}")
+        self._append_journal(self.loc.t("log.profile_loaded", path=str(path)))
         self._update_status()
         self._update_controls()
         return True
 
+    def _field_display_name(self) -> str:
+        field_id = str(self.field_combo.currentData() or "")
+        fallback = self.catalog.fields[field_id].name if field_id in self.catalog.fields else field_id
+        return self.loc.field_name(field_id, fallback)
+
     def _on_field_changed(self, *_args) -> None:
-        field_id = self.field_combo.currentData()
-        if field_id and field_id in self.catalog.fields:
-            self.field_info_label.setText(f"Поле: {self.catalog.fields[field_id].name}")
+        self.field_info_label.setText(
+            self.loc.t("label.field_info", value=self._field_display_name() or self.loc.t("value.none"))
+        )
         if self.engine is None:
-            self.route_info_label.setText("Маршрут: —")
+            self.route_info_label.setText(self.loc.t("label.route_info", value=self.loc.t("value.none")))
 
     def _on_token_settings_changed(self, *_args) -> None:
         self._update_templates_info()
@@ -599,12 +766,15 @@ class MainWindow(QMainWindow):
     def _update_templates_info(self) -> None:
         enabled = sum(1 for check in self._enabled_checks.values() if check.isChecked())
         self.templates_info_label.setText(
-            f"Шаблоны из assets/: загружено {len(self.catalog.token_order)} "
-            f"(включено {enabled}) · полей: {len(self.catalog.field_order)} · {self.catalog.asset_dir}"
+            self.loc.t(
+                "templates.info",
+                total=len(self.catalog.token_order),
+                enabled=enabled,
+                fields=len(self.catalog.field_order),
+                path=str(self.catalog.asset_dir),
+            )
         )
-        self.templates_info_label.setToolTip(
-            "Шаблоны загружаются автоматически из assets/ (PNG); добавьте новый PNG, чтобы он появился в таблице."
-        )
+        self.templates_info_label.setToolTip(self.loc.t("tooltip.templates"))
 
     # ------------------------------------------------------------------ mode helpers
     def _mode_changed(self, *_args) -> None:
@@ -617,20 +787,23 @@ class MainWindow(QMainWindow):
             and self.engine.state in (SessionState.IDLE, SessionState.STOPPED)
             and self._live_session is None
         ):
-            # Switching mode after a stopped session discards the old engine
-            # so the UI shows a clean idle state for the newly selected mode.
             self._dispose_bundle()
             self._objects_list_clear()
             self.preview_label.setPixmap(QPixmap())
-            self.preview_label.setText("Предпросмотр появится после запуска захвата")
+            self.preview_label.setText(self.loc.t("preview.placeholder"))
             self._last_preview_key = None
             self._backend_error = None
             self._waiting_focus = False
-        self.mode_hint_label.setText(MODE_HINTS.get(mode, ""))
-        self.mode_info_label.setText(f"Режим: {MODE_TITLES.get(mode, mode)}")
+        self.mode_hint_label.setText(self.loc.mode_hint(mode))
+        self.mode_info_label.setText(self.loc.t("label.mode_info", value=self.loc.mode_title(mode)))
         if self.engine is None and self._live_session is None:
-            self.route_info_label.setText("Маршрут: —")
-            self.target_info_label.setText("Предлагаемая цель: —" if mode == "live_vision" else "Текущая цель: —")
+            self.route_info_label.setText(self.loc.t("label.route_info", value=self.loc.t("value.none")))
+            self.target_info_label.setText(
+                self.loc.t(
+                    "label.proposed_target" if mode == "live_vision" else "label.target_info",
+                    value=self.loc.t("value.none"),
+                )
+            )
         self._update_status()
         self._update_controls()
 
@@ -640,13 +813,13 @@ class MainWindow(QMainWindow):
             return None
         parts = [part.strip() for part in text.replace("x", ",").replace(";", ",").split(",") if part.strip()]
         if len(parts) != 4:
-            raise ConfigError("Область захвата: укажите 4 числа left,top,width,height (например, 0,0,1280,720).")
+            raise ConfigError(self.loc.t("error.region_format"))
         try:
             left, top, width, height = (int(part) for part in parts)
         except ValueError as exc:
-            raise ConfigError("Область захвата: координаты и размеры должны быть целыми числами.") from exc
+            raise ConfigError(self.loc.t("error.region_numbers")) from exc
         if width <= 0 or height <= 0:
-            raise ConfigError("Область захвата: ширина и высота должны быть положительными.")
+            raise ConfigError(self.loc.t("error.region_positive"))
         return (left, top, width, height)
 
     def _resolve_region(self) -> tuple[int, int, int, int] | None:
@@ -665,14 +838,12 @@ class MainWindow(QMainWindow):
         window_title = self.window_combo.currentText().strip() or None
         allow_real = self.real_consent_check.isChecked()
         if mode == "replay" and not frames_dir:
-            raise ConfigError("Для режима Replay выберите папку с записанными кадрами (PNG/JPG).")
+            raise ConfigError(self.loc.t("error.replay_frames_missing"))
         if mode == "real":
             if not allow_real:
-                raise ConfigError(
-                    "Режим Real выключен по умолчанию. Подтвердите, что автоматизация разрешена правилами игры и платформы."
-                )
+                raise ConfigError(self.loc.t("error.real_consent_required"))
             if not window_title:
-                raise ConfigError("Для режима Real укажите заголовок окна игры (например, Roblox) для контроля фокуса.")
+                raise ConfigError(self.loc.t("error.real_window_title_required"))
         return RuntimeOptions(
             mode=mode,
             frames_dir=frames_dir,
@@ -686,15 +857,23 @@ class MainWindow(QMainWindow):
         )
 
     # ------------------------------------------------------------------ live vision
+    def _live_error_text(self) -> str:
+        if not self._live_error:
+            return ""
+        code, detail = self._live_error
+        return self.loc.live_error_text(code, detail)
+
     def _start_live_vision(self) -> None:
         try:
             profile = self._profile_from_ui()
             options = self._build_runtime_options("live_vision")
         except ConfigError as exc:
-            self._show_error("Ошибка настроек Live Vision", str(exc))
+            self._show_error(self.loc.t("title.error_live_settings"), self.loc.error_message(exc))
             return
         if self._live_vision_factory is None:
-            self._show_error("Live Vision недоступен", "Фабрика Live Vision не настроена.")
+            self._show_error(
+                self.loc.t("title.live_unavailable"), self.loc.t("error.live_factory_missing")
+            )
             return
         self._dispose_bundle()
         self._dispose_live()
@@ -702,7 +881,7 @@ class MainWindow(QMainWindow):
         self._live_snapshot = None
         self._objects_list_clear()
         self.preview_label.setPixmap(QPixmap())
-        self.preview_label.setText("Live Vision запускается…")
+        self.preview_label.setText(self.loc.t("preview.live_starting"))
         try:
             session = self._live_vision_factory(
                 profile,
@@ -711,20 +890,24 @@ class MainWindow(QMainWindow):
                 self._bridge.live_error.emit,
             )
         except Exception as exc:
-            self._show_error("Не удалось запустить Live Vision", str(exc))
+            self._show_error(self.loc.t("title.live_start_error"), self.loc.runtime_error_message(exc))
             return
         self._live_session = session
         self._base_profile = profile.copy()
+        region_text = format_region(options.region) if options.region is not None else self.loc.t("log.live_region_full")
         self._append_journal(
-            f"Live Vision запущен: область={options.region if options.region is not None else 'весь экран'}, "
-            f"порог={profile.confidence_threshold:.2f}. Команды управления не отправляются."
+            self.loc.t(
+                "log.live_started",
+                region=region_text,
+                threshold=profile.confidence_threshold,
+            )
         )
         self._update_status()
         self._update_controls()
         try:
             session.start()
         except Exception as exc:
-            self._on_live_error(str(exc))
+            self._on_live_error("generic", str(exc))
 
     def _stop_live(self, reason: str = "user_stop") -> None:
         session = self._live_session
@@ -738,7 +921,9 @@ class MainWindow(QMainWindow):
                 session.close()
             except Exception:
                 logger.exception("error closing Live Vision")
-            self._append_journal(f"Live Vision остановлен ({reason}). Ввод не отправлялся.")
+            self._append_journal(
+                self.loc.t("log.live_stopped", reason=self.loc.reason_text(reason))
+            )
         self._live_error = None
         self._update_status()
         self._update_controls()
@@ -760,7 +945,7 @@ class MainWindow(QMainWindow):
         if self._closing:
             return
         if not snapshot.capture_ok:
-            self._on_live_error(snapshot.error or "ошибка захвата")
+            self._on_live_error(snapshot.error_code or "generic", snapshot.error or "")
             return
         self._live_snapshot = snapshot
         self._live_error = None
@@ -769,23 +954,39 @@ class MainWindow(QMainWindow):
         self._set_objects(snapshot.observations, proposed)
         if snapshot.proposed is not None:
             target = snapshot.proposed
-            self.target_info_label.setText(
-                f"Предлагаемая цель: {target.token_type} (приоритет {target.priority}, conf {target.confidence:.2f})"
+            summary = self.loc.t(
+                "target.summary",
+                name=self.loc.token_name(target.token_type),
+                priority=target.priority,
+                confidence=target.confidence,
             )
-            target_text = f"{target.token_type} p={target.priority}"
+            self.target_info_label.setText(self.loc.t("label.proposed_target", value=summary))
+            target_text = self.loc.t(
+                "target.summary_live",
+                name=self.loc.token_name(target.token_type),
+                priority=target.priority,
+            )
         else:
-            self.target_info_label.setText("Предлагаемая цель: —")
-            target_text = "нет"
+            self.target_info_label.setText(self.loc.t("label.proposed_target", value=self.loc.t("value.none")))
+            target_text = self.loc.t("value.none")
         self._append_journal(
-            f"Live Vision #{snapshot.frame_index}: найдено {len(snapshot.observations)}, цель: {target_text}"
+            self.loc.t(
+                "log.live_snapshot",
+                frame=snapshot.frame_index,
+                found=len(snapshot.observations),
+                target=target_text,
+            )
         )
         self._update_status()
         self._update_controls()
 
-    def _on_live_error(self, message: str) -> None:
+    def _on_live_error(self, code: str, detail: str = "") -> None:
         if self._closing:
             return
-        self._live_error = message
+        if not detail and code not in ("capture_unavailable", "capture_error", "vision_error", "generic"):
+            detail = code
+            code = "generic"
+        self._live_error = (code, detail)
         session = self._live_session
         self._live_session = None
         if session is not None:
@@ -797,7 +998,9 @@ class MainWindow(QMainWindow):
                 session.close()
             except Exception:
                 pass
-        self._append_journal(f"ОШИБКА Live Vision: {message}")
+        self._append_journal(
+            self.loc.t("log.live_error", message=self.loc.live_error_text(code, detail))
+        )
         self._update_status()
         self._update_controls()
 
@@ -839,36 +1042,41 @@ class MainWindow(QMainWindow):
             profile = self._profile_from_ui()
             options = self._build_runtime_options(mode)
         except ConfigError as exc:
-            self._show_error("Ошибка настроек", str(exc))
+            self._show_error(self.loc.t("title.error_settings"), self.loc.error_message(exc))
             return
         self._dispose_live()
         self._dispose_bundle()
         self._start_pending = True
         self._backend_error = None
         self._waiting_focus = False
-        self.route_info_label.setText("Маршрут: —")
-        self.target_info_label.setText("Текущая цель: —")
+        self.route_info_label.setText(self.loc.t("label.route_info", value=self.loc.t("value.none")))
+        self.target_info_label.setText(self.loc.t("label.target_info", value=self.loc.t("value.none")))
         self._set_objects([], None)
         self._last_preview_key = None
         self._append_journal(
-            f"Запуск сессии: режим={MODE_TITLES[mode]}, профиль={profile.name}, поле={profile.field_id}, "
-            f"пушка={'вкл' if profile.cannon_enabled else 'выкл'}, порог={profile.confidence_threshold:.2f}"
+            self.loc.t(
+                "log.starting_session",
+                mode=self.loc.mode_title(mode),
+                profile=profile.name,
+                field=self.loc.field_name(profile.field_id, self.catalog.fields[profile.field_id].name),
+                cannon=self.loc.t("log.cannon_on" if profile.cannon_enabled else "log.cannon_off"),
+                threshold=profile.confidence_threshold,
+            )
         )
         try:
             bundle = self._runtime_factory(options, profile)
         except Exception as exc:
             self._start_pending = False
-            self._show_error("Не удалось запустить режим", str(exc))
+            self._show_error(self.loc.t("title.start_error"), self.loc.runtime_error_message(exc))
             self._update_status()
             self._update_controls()
             return
         self._attach_engine(bundle)
         self._base_profile = profile.copy()
         try:
-            mode_name = self._current_mode()
             from config.diagnostics import save_last_mode
 
-            save_last_mode(mode_name)
+            save_last_mode(mode)
         except Exception:
             pass
         self._update_status()
@@ -877,7 +1085,9 @@ class MainWindow(QMainWindow):
             self.runner.start(profile)
         except Exception as exc:
             self._start_pending = False
-            self._show_error("Ошибка запуска движка", str(exc))
+            self._show_error(
+                self.loc.t("title.engine_start_error"), self.loc.runtime_error_message(exc)
+            )
             self._dispose_bundle()
             self._update_status()
             self._update_controls()
@@ -897,14 +1107,14 @@ class MainWindow(QMainWindow):
             self.runner.stop()
 
     def _emergency_clicked(self) -> None:
-        self._append_journal("Нажата аварийная остановка.")
+        self._append_journal(self.loc.t("log.emergency_pressed"))
         if self._live_session is not None:
             self._stop_live("emergency_stop")
         elif self.runner is not None:
             self.runner.emergency_stop("gui_emergency_stop")
 
     def _show_error(self, title: str, message: str) -> None:
-        self._append_journal(f"ОШИБКА — {title}: {message}")
+        self._append_journal(self.loc.t("log.error_prefix", title=title, message=message))
         QMessageBox.warning(self, title, message)
 
     # ------------------------------------------------------------------ engine events
@@ -912,37 +1122,47 @@ class MainWindow(QMainWindow):
         if self._closing or self.engine is None:
             return
         self._start_pending = False
-        self._append_journal(f"[{event.timestamp:8.3f}] {event.state:10s} {event.kind}: {event.message}")
+        self._append_journal(self.loc.format_event(event))
         if event.kind == EventKind.WAITING_FOR_FOCUS:
             self._waiting_focus = True
         elif event.kind in (EventKind.FOCUS_ACQUIRED, EventKind.FAULT):
             self._waiting_focus = False
         if event.kind == EventKind.ROUTE_SELECTED:
             data = event.data
+            method = self.loc.route_method(str(data.get("route_method", "")))
             self.route_info_label.setText(
-                f"Маршрут: {data.get('route_id', '—')} ({data.get('route_method', '—')})"
+                self.loc.t(
+                    "label.route_info",
+                    value=f"{data.get('route_id', self.loc.t('value.none'))} ({method})",
+                )
             )
-            field_id = data.get("field_id")
-            if field_id in self.catalog.fields:
-                self.field_info_label.setText(f"Поле: {self.catalog.fields[field_id].name}")
+            field_id = str(data.get("field_id", ""))
+            fallback = str(data.get("field_name") or field_id)
+            self.field_info_label.setText(
+                self.loc.t("label.field_info", value=self.loc.field_name(field_id, fallback))
+            )
         elif event.kind == EventKind.TARGET_SELECTED:
             target = event.data.get("target", {})
-            self.target_info_label.setText(
-                f"Текущая цель: {target.get('token_type', '—')} (приоритет {target.get('priority', '—')}, "
-                f"conf {target.get('confidence', 0.0):.2f})"
+            summary = self.loc.t(
+                "target.summary",
+                name=self.loc.token_name(str(target.get("token_type", "?"))),
+                priority=int(target.get("priority", 0) or 0),
+                confidence=float(target.get("confidence", 0.0) or 0.0),
             )
+            self.target_info_label.setText(self.loc.t("label.target_info", value=summary))
         elif event.kind == EventKind.TARGET_SWITCHED:
             target = event.data.get("to", {})
-            self.target_info_label.setText(
-                f"Текущая цель: {target.get('token_type', '—')} (приоритет {target.get('priority', '—')}, "
-                f"переключение: {event.data.get('reason', '—')})"
+            summary = self.loc.t(
+                "target.summary",
+                name=self.loc.token_name(str(target.get("token_type", "?"))),
+                priority=int(target.get("priority", 0) or 0),
+                confidence=float(target.get("confidence", 0.0) or 0.0),
             )
+            self.target_info_label.setText(self.loc.t("label.target_info", value=summary))
         elif event.kind in (EventKind.TARGET_LOST, EventKind.COLLECT_CONFIRMED, EventKind.COLLECT_UNCONFIRMED):
-            self.target_info_label.setText("Текущая цель: —")
+            self.target_info_label.setText(self.loc.t("label.target_info", value=self.loc.t("value.none")))
         elif event.kind == EventKind.TARGETS_OBSERVED:
-            observations = event.data.get("observations", [])
-            # Engine keeps last frame/observations; refresh preview immediately.
-            self._refresh_engine_preview(observations)
+            self._refresh_engine_preview()
         if event.kind == EventKind.FAULT:
             self._backend_error = str(event.data.get("fault") or "fault")
             self._waiting_focus = False
@@ -954,29 +1174,36 @@ class MainWindow(QMainWindow):
             self._waiting_focus = False
 
     # ------------------------------------------------------------------ preview and object list
+    def _update_found_count(self, count: int) -> None:
+        self.objects_count_label.setText(self.loc.t("label.found_count", count=int(count)))
+
     def _objects_list_clear(self) -> None:
         self.objects_list.clear()
-        self.objects_count_label.setText("Найдено: 0")
+        self._update_found_count(0)
 
-    def _set_objects(self, observations: list[Any], proposed: Any = None, priorities: dict[str, int] | None = None) -> None:
+    def _set_objects(self, observations: list[Any], proposed: Any = None) -> None:
         self.objects_list.clear()
+        proposed_obs = getattr(proposed, "observation", proposed)
         proposed_key = None
-        if proposed is not None:
-            proposed_key = (proposed.token_type, proposed.bbox)
+        if proposed_obs is not None:
+            proposed_key = (proposed_obs.token_type, proposed_obs.bbox)
         for obs in observations:
             marker = ""
             if proposed_key is not None and (obs.token_type, obs.bbox) == proposed_key:
-                marker = "→ ЦЕЛЬ  "
-            extra = ""
-            if priorities and obs.token_type in priorities:
-                extra = f"  p={priorities[obs.token_type]}"
-            self.objects_list.addItem(
-                f"{marker}{obs.token_type}  conf={obs.confidence:.2f}  "
-                f"x={obs.center[0]:.0f}, y={obs.center[1]:.0f}{extra}"
+                marker = self.loc.t("object.target_marker")
+            row = self.loc.t(
+                "object.row",
+                marker=marker,
+                name=self.loc.token_name(obs.token_type),
+                confidence=obs.confidence,
+                x=obs.center[0],
+                y=obs.center[1],
+                priority="",
             )
-        self.objects_count_label.setText(f"Найдено: {len(observations)}")
+            self.objects_list.addItem(row)
+        self._update_found_count(len(observations))
 
-    def _refresh_engine_preview(self, observations_payload: list[dict] | None = None) -> None:
+    def _refresh_engine_preview(self) -> None:
         if self.engine is None:
             return
         observations = self.engine.last_observations
@@ -1030,84 +1257,92 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ status and controls
     def _update_status(self) -> None:
+        loc = self.loc
         mode = self._current_mode()
-        self.mode_info_label.setText(f"Режим: {MODE_TITLES.get(mode, mode)}")
+        self.mode_info_label.setText(loc.t("label.mode_info", value=loc.mode_title(mode)))
         self._update_templates_info()
+        none = loc.t("value.none")
         if mode == "live_vision" or self._live_session is not None:
             running = self._live_session is not None
             snapshot = self._live_snapshot
-            if running and self._live_error is None:
-                self.status_label.setText("Live Vision: наблюдение (команды управления не отправляются)")
-                self.capture_state_label.setText("Захват: активен")
-                self.backend_state_label.setText("Backend: работает (Live Vision)")
-                obs = snapshot.observations if snapshot else []
-                proposed = snapshot.proposed if snapshot else None
-                frames = snapshot.frame_index if snapshot else 0
-                target_text = (
-                    f"{proposed.token_type} p={proposed.priority}" if proposed is not None else "—"
+            error_text = self._live_error_text()
+            proposed_summary = none
+            if snapshot is not None and snapshot.proposed is not None:
+                proposed_summary = loc.t(
+                    "target.summary_live",
+                    name=loc.token_name(snapshot.proposed.token_type),
+                    priority=snapshot.proposed.priority,
                 )
+            self.target_info_label.setText(loc.t("label.proposed_target", value=proposed_summary))
+            if running and self._live_error is None:
+                self.status_label.setText(loc.t("status.live.running"))
+                self.capture_state_label.setText(loc.t("status.capture.active"))
+                self.backend_state_label.setText(loc.t("status.engine.live_running"))
                 self.stats_label.setText(
-                    f"Кадров: {frames}  ·  Найдено объектов: {len(obs)}  ·  Предлагаемая цель: {target_text}  ·  "
-                    "Реальный ввод: НЕ отправляется  ·  Ошибок: 0"
+                    loc.t(
+                        "stats.live_summary",
+                        frames=snapshot.frame_index if snapshot else 0,
+                        found=len(snapshot.observations) if snapshot else 0,
+                        target=proposed_summary,
+                        errors=0,
+                    )
                 )
             elif self._live_error:
-                self.status_label.setText("Live Vision: ошибка")
-                self.capture_state_label.setText("Захват: ошибка")
-                self.backend_state_label.setText(f"Backend: ошибка — {self._live_error}")
-                self.stats_label.setText(
-                    f"Live Vision недоступен: {self._live_error}  ·  Реальный ввод: НЕ отправлялся"
-                )
+                self.status_label.setText(loc.t("status.live.error"))
+                self.capture_state_label.setText(loc.t("status.capture.error"))
+                self.backend_state_label.setText(loc.t("status.engine.error", message=error_text))
+                self.stats_label.setText(loc.t("stats.live_error", error=error_text))
             else:
-                self.status_label.setText("Live Vision: остановлено")
-                self.capture_state_label.setText("Захват: неактивен")
-                self.backend_state_label.setText("Backend: готов")
-                self.stats_label.setText(
-                    "Live Vision: нажмите «Старт» для захвата выбранного окна/области. "
-                    "Команды управления не отправляются."
-                )
+                self.status_label.setText(loc.t("status.live.stopped"))
+                self.capture_state_label.setText(loc.t("status.capture.inactive"))
+                self.backend_state_label.setText(loc.t("status.engine.ready"))
+                self.stats_label.setText(loc.t("stats.live_idle"))
             return
 
+        self.target_info_label.setText(loc.t("label.target_info", value=none))
         if self.engine is None:
-            self.status_label.setText(f"Ожидание (IDLE) — {MODE_TITLES.get(mode, mode)}")
-            self.capture_state_label.setText("Захват: неактивен")
-            self.backend_state_label.setText("Backend: готов")
-            self.mode_info_label.setText(f"Режим: {MODE_TITLES.get(mode, mode)}")
-            self.route_info_label.setText("Маршрут: —")
-            self.target_info_label.setText("Текущая цель: —")
+            self.status_label.setText(loc.t("status.idle", mode=loc.mode_title(mode)))
+            self.capture_state_label.setText(loc.t("status.capture.inactive"))
+            self.backend_state_label.setText(loc.t("status.engine.ready"))
+            self.route_info_label.setText(loc.t("label.route_info", value=none))
             self.stats_label.setText(
-                "Подтверждено: 0  ·  Не подтверждено: 0  ·  Попыток сбора: 0  ·  Ошибок: 0  ·  Паузы: 0"
+                loc.t("stats.engine_summary", c=0, u=0, a=0, e=0, p=0)
             )
             return
 
         state = self.engine.state
         stats = self.engine.stats.snapshot()
-        label = STATE_LABELS.get(state, state.value)
-        self.status_label.setText(f"Состояние: {label} ({state.value})")
+        self.status_label.setText(loc.t("status.engine_state", label=loc.state_name(state.value)))
         if self._start_pending:
-            self.capture_state_label.setText("Захват: запуск…")
-            self.backend_state_label.setText("Backend: запускается…")
+            self.capture_state_label.setText(loc.t("status.capture.starting"))
+            self.backend_state_label.setText(loc.t("status.engine.starting"))
         elif self._waiting_focus:
-            self.capture_state_label.setText("Захват: ожидание фокуса окна игры")
+            self.capture_state_label.setText(loc.t("status.capture.waiting_focus"))
         elif state in ACTIVE_STATES:
-            self.capture_state_label.setText("Захват: активен")
+            self.capture_state_label.setText(loc.t("status.capture.active"))
         elif state == SessionState.PAUSED:
-            self.capture_state_label.setText("Захват: пауза")
+            self.capture_state_label.setText(loc.t("status.capture.paused"))
         elif state == SessionState.RECOVERING:
-            self.capture_state_label.setText("Захват: восстановление")
+            self.capture_state_label.setText(loc.t("status.capture.recovering"))
         elif self._backend_error:
-            self.capture_state_label.setText("Захват: остановлен")
+            self.capture_state_label.setText(loc.t("status.capture.stopped"))
         else:
-            self.capture_state_label.setText("Захват: остановлен")
+            self.capture_state_label.setText(loc.t("status.capture.stopped"))
         if self._backend_error:
-            self.backend_state_label.setText(f"Backend: ошибка — {self._backend_error}")
+            self.backend_state_label.setText(
+                loc.t("status.engine.error", message=loc.fault_text(self._backend_error))
+            )
         elif state in ACTIVE_STATES or state in (SessionState.PAUSED, SessionState.RECOVERING):
-            self.backend_state_label.setText("Backend: работает")
+            self.backend_state_label.setText(loc.t("status.engine.running"))
         elif self._start_pending:
-            self.backend_state_label.setText("Backend: запускается…")
+            self.backend_state_label.setText(loc.t("status.engine.starting"))
         else:
-            self.backend_state_label.setText("Backend: готов" if state != SessionState.STOPPED else "Backend: остановлен")
+            self.backend_state_label.setText(
+                loc.t("status.engine.stopped" if state == SessionState.STOPPED else "status.engine.ready")
+            )
         self.stats_label.setText(
-            "Подтверждено: {c}  ·  Не подтверждено: {u}  ·  Попыток сбора: {a}  ·  Ошибок: {e}  ·  Пауз: {p}".format(
+            loc.t(
+                "stats.engine_summary",
                 c=stats["confirmed_collections"],
                 u=stats["unconfirmed_collections"],
                 a=stats["collect_attempts"],
@@ -1117,18 +1352,13 @@ class MainWindow(QMainWindow):
         )
 
     def _config_controls_enabled(self) -> bool:
-        if self._closing:
+        if self._closing or self._start_pending:
             return False
         if self._live_session is not None:
-            return False
-        if self._start_pending:
             return False
         if self.engine is not None:
             return self.engine.state in (SessionState.IDLE, SessionState.STOPPED)
         return True
-
-    def _live_running(self) -> bool:
-        return self._live_session is not None
 
     def _update_controls(self) -> None:
         mode = self._current_mode()
@@ -1136,6 +1366,7 @@ class MainWindow(QMainWindow):
         for widget in (
             self.profile_combo,
             self.mode_combo,
+            self.language_combo,
             self.field_combo,
             self.cannon_check,
             self.token_table,
@@ -1154,7 +1385,7 @@ class MainWindow(QMainWindow):
         self.real_consent_check.setVisible(mode == "real")
         self.real_consent_check.setEnabled(config_enabled and mode == "real")
 
-        if self._live_running():
+        if self._live_session is not None:
             self.start_button.setEnabled(False)
             self.pause_button.setEnabled(False)
             self.resume_button.setEnabled(False)
@@ -1201,4 +1432,4 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
-__all__ = ["MainWindow", "MODE_HINTS", "MODE_TITLES", "STATE_LABELS"]
+__all__ = ["MainWindow"]

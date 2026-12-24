@@ -104,3 +104,6 @@ def test_cli_gui_parser_accepts_new_modes_and_options() -> None:
         assert parser.parse_args(["gui", "--mode", mode]).mode == mode
     probe_args = parser.parse_args(["probe", "--duration", "1", "--startup-grace-ms", "0"])
     assert probe_args.startup_grace_ms == 0 and probe_args.profiles_dir is None
+    lang_args = parser.parse_args(["gui", "--language", "en_US"])
+    assert lang_args.language == "en_US"
+    assert parser.parse_args(["gui"]).language is None

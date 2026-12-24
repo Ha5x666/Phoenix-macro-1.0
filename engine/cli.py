@@ -351,6 +351,7 @@ def cmd_gui(args: argparse.Namespace) -> int:
         verbose=args.verbose,
         skip_first_run=bool(getattr(args, "skip_first_run", False)),
         smoke_test_ms=int(getattr(args, "smoke_test_ms", 0) or 0),
+        language=getattr(args, "language", None),
     )
 
 
@@ -386,6 +387,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="operation mode (default: safe Simulation)",
     )
     p_gui.add_argument("--skip-first-run", action="store_true", help="skip the first-run welcome dialog")
+    p_gui.add_argument(
+        "--language",
+        choices=("ru_RU", "en_US"),
+        default=None,
+        help="interface language (default: saved setting, Russian on first run)",
+    )
     p_gui.add_argument(
         "--smoke-test-ms",
         type=nonnegative_int,

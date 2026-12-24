@@ -35,6 +35,8 @@ def normalize_argv(argv: list[str]) -> list[str]:
 
 
 def _show_fatal(message: str, details: str) -> None:
+    log_dir = None
+    crash_file = None
     try:
         from config import paths
 
@@ -45,20 +47,36 @@ def _show_fatal(message: str, details: str) -> None:
             handle.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n{details}\n")
     except Exception:
         crash_file = None
+    try:
+        from config.diagnostics import get_language
+        from i18n import Translator
+
+        loc = Translator(get_language())
+    except Exception:
+        loc = None
     logger.error("fatal launcher error: %s\n%s", message, details)
     if sys.stderr is not None:
-        print(f"Ошибка запуска Phoenix Macro: {message}", file=sys.stderr)
-        if crash_file is not None:
-            print(f"Подробности: {crash_file}", file=sys.stderr)
+        if loc is not None:
+            print(loc.t("app.fatal_console", message=message), file=sys.stderr)
+            if crash_file is not None:
+                print(loc.t("app.fatal_details", path=str(crash_file)), file=sys.stderr)
+        else:
+            print(f"Phoenix Macro launch error: {message}", file=sys.stderr)
     try:
         from PySide6.QtWidgets import QApplication, QMessageBox
 
         _app = QApplication.instance() or QApplication(sys.argv[:1])
-        QMessageBox.critical(
-            None,
-            "Ошибка запуска Phoenix Macro",
-            f"Не удалось запустить приложение:\n{message}\n\nПодробности: {crash_file or 'см. logs'}",
+        title = loc.t("app.fatal_title") if loc is not None else "Phoenix Macro"
+        body = (
+            loc.t(
+                "app.fatal_message",
+                message=message,
+                path=str(crash_file or (log_dir or "logs")),
+            )
+            if loc is not None
+            else message
         )
+        QMessageBox.critical(None, title, body)
     except Exception:
         pass
 

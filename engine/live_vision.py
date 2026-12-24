@@ -31,6 +31,7 @@ class LiveVisionSnapshot:
     frame_index: int = 0
     capture_ok: bool = True
     error: str | None = None
+    error_code: str | None = None
 
 
 class LiveVisionSession:
@@ -47,7 +48,7 @@ class LiveVisionSession:
         frame_interval_s: float = 0.3,
         clock: Callable[[], float] = time.monotonic,
         on_snapshot: Callable[[LiveVisionSnapshot], None] | None = None,
-        on_error: Callable[[str], None] | None = None,
+        on_error: Callable[[str, str], None] | None = None,
     ) -> None:
         if frame_interval_s <= 0:
             raise ValueError("frame_interval_s must be positive")
@@ -58,6 +59,7 @@ class LiveVisionSession:
         self.clock = clock
         self._on_snapshot = on_snapshot
         self._on_error = on_error
+        self.last_error_code: str | None = None
         self._owns_capture = capture is None
         self.capture: CaptureSource = capture or MSSScreenCapture(region=self.region)
         self.detector = detector or TemplateTokenDetector.from_catalog(
@@ -86,7 +88,7 @@ class LiveVisionSession:
         thread = self._thread
         return bool(thread is not None and thread.is_alive())
 
-    def _error_snapshot(self, message: str, now: float) -> LiveVisionSnapshot:
+    def _error_snapshot(self, code: str, detail: str, now: float) -> LiveVisionSnapshot:
         snapshot = LiveVisionSnapshot(
             timestamp=now,
             frame=None,
@@ -94,13 +96,15 @@ class LiveVisionSession:
             proposed=None,
             frame_index=self._frame_index,
             capture_ok=False,
-            error=message,
+            error=detail,
+            error_code=code,
         )
-        self.last_error = message
+        self.last_error = detail
+        self.last_error_code = code
         self.last_snapshot = snapshot
         if self._on_error is not None:
             try:
-                self._on_error(message)
+                self._on_error(code, detail)
             except Exception:
                 pass
         return snapshot
@@ -110,24 +114,24 @@ class LiveVisionSession:
         now = float(self.clock() if now is None else now)
         try:
             if not self.capture.is_available():
-                raise CaptureUnavailableError("источник захвата недоступен")
+                return self._error_snapshot("capture_unavailable", "capture source is unavailable", now)
             frame = self.capture.grab()
             if not isinstance(frame, Frame):
-                raise CaptureUnavailableError("захват вернул некорректный кадр")
+                return self._error_snapshot("capture_error", "capture returned an invalid frame", now)
         except CaptureUnavailableError as exc:
-            return self._error_snapshot(str(exc), now)
+            return self._error_snapshot("capture_unavailable", str(exc), now)
         except Exception as exc:
-            return self._error_snapshot(f"ошибка захвата: {exc}", now)
+            return self._error_snapshot("capture_error", f"capture failed: {exc}", now)
 
         frame.timestamp = now
         try:
             observations = list(self.detector.detect(frame))
             for item in observations:
                 if not isinstance(item, Observation):
-                    raise VisionError("детектор вернул некорректное наблюдение")
+                    raise VisionError("detector returned an invalid observation")
             observations.sort(key=lambda obs: (-obs.confidence, obs.token_type, obs.bbox))
         except Exception as exc:
-            return self._error_snapshot(f"ошибка распознавания: {exc}", now)
+            return self._error_snapshot("vision_error", f"detector failed: {exc}", now)
 
         cost_fn = anchor_cost(frame.width / 2.0, frame.height / 2.0)
         selection = self.selector.select(observations, now, cost_fn, current=None)
@@ -142,6 +146,7 @@ class LiveVisionSession:
         )
         self.last_snapshot = snapshot
         self.last_error = None
+        self.last_error_code = None
         if self._on_snapshot is not None:
             try:
                 self._on_snapshot(snapshot)

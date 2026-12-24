@@ -3,91 +3,115 @@
 from __future__ import annotations
 
 import html
-from typing import Any
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
 from config.diagnostics import (
     OPTIONAL_PACKAGES,
-    PACKAGE_LABELS,
     REQUIRED_PACKAGES,
     EnvironmentReport,
 )
+from i18n import DEFAULT_LOCALE, Translator
 
 
-def format_first_run_html(report: EnvironmentReport) -> str:
+def format_first_run_html(report: EnvironmentReport, translator: Translator | None = None) -> str:
+    loc = translator or Translator(DEFAULT_LOCALE)
+
     def mark(ok: bool) -> str:
         return "✅" if ok else "❌"
 
     resources_ok = report.assets_ok and report.fields_ok and report.template_count > 0
     rows = [
-        f"<p><b>Ресурсы:</b> {mark(resources_ok)} найдено шаблонов: <b>{report.template_count}</b>, "
-        f"полей: <b>{report.field_count}</b>.",
-        f"<span style='color:#555'>{html.escape(report.assets_dir)}</span><br>"
-        f"<span style='color:#555'>{html.escape(report.fields_file)}</span></p>",
-        "<p><b>Зависимости:</b></p><ul>",
+        loc.t(
+            "first_run.resources",
+            mark=mark(resources_ok),
+            templates=report.template_count,
+            fields=report.field_count,
+            assets_path=html.escape(report.assets_dir),
+            fields_path=html.escape(report.fields_file),
+        ),
+        loc.t("first_run.dependencies_header"),
     ]
     for name in (*REQUIRED_PACKAGES, *OPTIONAL_PACKAGES):
         version = report.packages.get(name)
-        kind = "обязательный" if name in REQUIRED_PACKAGES else "опциональный"
-        label = PACKAGE_LABELS.get(name, name)
-        value = html.escape(str(version)) if version else "не установлен"
-        rows.append(f"<li>{mark(bool(version))} {html.escape(label)} — {value} <i>({kind})</i></li>")
+        kind = loc.t("first_run.kind_required" if name in REQUIRED_PACKAGES else "first_run.kind_optional")
+        label = html.escape(loc.package_label(name))
+        if not version:
+            value = loc.t("first_run.not_installed")
+        elif str(version) == "installed":
+            value = loc.t("first_run.installed")
+        else:
+            value = html.escape(str(version))
+        rows.append(
+            loc.t(
+                "first_run.package_row",
+                mark=mark(bool(version)),
+                label=label,
+                version=value,
+                kind=kind,
+            )
+        )
     rows.append("</ul>")
-    rows.append(
-        "<p><b>Выбранный режим по умолчанию: Simulation</b> — синтетический мир, без Roblox и без реального ввода. "
-        "Это самый безопасный способ проверить движок и компьютерное зрение.</p>"
-    )
-    rows.append(
-        "<p><b>Live Vision:</b> выберите режим Live Vision в главном окне, при необходимости нажмите "
-        "«Найти окна» и выберите окно игры (или укажите область вручную). Этот режим только смотрит на экран "
-        "и показывает найденные токены и предлагаемую цель AI Gather — команды управления не отправляются.</p>"
-    )
-    rows.append("<p><b>Ограничения и недоступные функции:</b></p><ul>")
-    for item in report.limitations:
+    rows.append(loc.t("first_run.default_mode"))
+    rows.append(loc.t("first_run.live_vision_hint"))
+    rows.append(loc.t("first_run.limitations_header"))
+    for item in report.localized_limitations(loc):
         rows.append(f"<li>{html.escape(item)}</li>")
     rows.append("</ul>")
     if report.missing_required:
-        rows.append(
-            "<p style='color:#b00020'><b>Внимание:</b> отсутствуют обязательные зависимости. "
-            "Установите их через start.bat (Windows) или start.sh (macOS/Linux).</p>"
-        )
+        rows.append(loc.t("first_run.missing_required_warning"))
     rows.append(
-        f"<p><span style='color:#555'>Профили: {html.escape(report.profiles_dir)}<br>"
-        f"Журналы: {html.escape(report.logs_dir)}</span></p>"
+        loc.t(
+            "first_run.paths_footer",
+            profiles=html.escape(report.profiles_dir),
+            logs=html.escape(report.logs_dir),
+        )
     )
     return "".join(rows)
 
 
 class FirstRunDialog(QDialog):
-    def __init__(self, report: EnvironmentReport, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        report: EnvironmentReport,
+        translator: Translator | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.report = report
-        self.setWindowTitle("Phoenix Macro — первый запуск")
+        self.loc = translator or Translator(DEFAULT_LOCALE)
+        self.setWindowTitle(self.loc.t("first_run.title"))
         self.setMinimumWidth(700)
         self.setMinimumHeight(520)
         layout = QVBoxLayout(self)
-        heading = QLabel("<h2>Добро пожаловать в Phoenix Macro</h2>", self)
-        layout.addWidget(heading)
-        self.report_label = QLabel(format_first_run_html(report), self)
+        self.heading_label = QLabel(self.loc.t("first_run.heading"), self)
+        self.heading_label.setTextFormat(Qt.TextFormat.RichText)
+        layout.addWidget(self.heading_label)
+        self.report_label = QLabel(format_first_run_html(report, self.loc))
         self.report_label.setTextFormat(Qt.TextFormat.RichText)
         self.report_label.setWordWrap(True)
         self.report_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.report_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        layout.addWidget(self.report_label, 1)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidget(self.report_label)
+        layout.addWidget(scroll, 1)
         buttons = QHBoxLayout()
         buttons.addStretch(1)
-        self.continue_button = QPushButton("Продолжить в Simulation", self)
+        self.continue_button = QPushButton(self.loc.t("button.continue_simulation"), self)
         self.continue_button.setDefault(True)
-        self.exit_button = QPushButton("Выход", self)
+        self.exit_button = QPushButton(self.loc.t("button.exit"), self)
         self.continue_button.clicked.connect(self.accept)
         self.exit_button.clicked.connect(self.reject)
         buttons.addWidget(self.continue_button)
@@ -95,8 +119,4 @@ class FirstRunDialog(QDialog):
         layout.addLayout(buttons)
 
 
-def report_to_dict(report: EnvironmentReport) -> dict[str, Any]:
-    return report.to_dict()
-
-
-__all__ = ["FirstRunDialog", "format_first_run_html", "report_to_dict"]
+__all__ = ["FirstRunDialog", "format_first_run_html"]

@@ -29,6 +29,7 @@ hiddenimports = [
     "roblox_api",
     "controller.pynput_controller",
     # Third-party runtime dependencies used by tests
+    "run",
     "cv2",
     "numpy",
     "httpx",
@@ -69,6 +70,9 @@ datas = [
     (str(project_root / "config" / "data"), "config/data"),
     (str(project_root / "profiles"), "profiles"),
     (str(project_root / "pyproject.toml"), "."),
+    (str(project_root / "main.py"), "."),
+    (str(project_root / "start.bat"), "."),
+    (str(project_root / "PhoenixMacro.spec"), "."),
 ]
 
 a = Analysis(

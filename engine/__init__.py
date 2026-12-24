@@ -2,6 +2,7 @@
 
 from .engine import Engine
 from .events import EngineEvent, EventKind, EventSink
+from .live_vision import LiveVisionSession, LiveVisionSnapshot
 from .runner import EngineRunner
 from .states import (
     ACTIVE_STATES,
@@ -19,6 +20,8 @@ __all__ = [
     "EventKind",
     "EventSink",
     "InvalidTransitionError",
+    "LiveVisionSession",
+    "LiveVisionSnapshot",
     "SessionState",
     "StateMachine",
     "TransitionRecord",

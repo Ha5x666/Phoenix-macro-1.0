@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 from .catalog import Catalog
+from . import paths
 from .models import (
     ConfigError,
     Profile,
@@ -16,7 +17,7 @@ from .models import (
     validate_profile,
 )
 
-DEFAULT_PROFILES_DIR = Path(__file__).resolve().parent.parent / "profiles"
+DEFAULT_PROFILES_DIR = paths.default_profiles_dir()
 
 
 class ProfileStore:
@@ -27,7 +28,7 @@ class ProfileStore:
     """
 
     def __init__(self, directory: Path | str | None = None, catalog: Catalog | None = None) -> None:
-        self.directory = Path(directory) if directory is not None else DEFAULT_PROFILES_DIR
+        self.directory = Path(directory) if directory is not None else paths.default_profiles_dir()
         self.catalog = catalog
 
     def _require_catalog(self) -> Catalog:

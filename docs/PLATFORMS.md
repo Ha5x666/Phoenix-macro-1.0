@@ -17,9 +17,11 @@
 - Фокус: заголовок foreground-окна должен содержать подстроку `--window-title` (например, `Roblox`). Если окно не в фокусе или API вернул пустой заголовок — `focus_lost` → безопасная остановка.
 - Захват: `--region left,top,width,height` или монитор по умолчанию (MSS monitor 1). При ошибке захвата — `capture_unavailable` → safe stop.
 - Ввод: только при `--allow-real-input`; pynput шлёт обычные OS-события клавиатуры/мыши. Удерживаемые клавиши отслеживаются и отпускаются при паузе/остановке/ошибке.
-- Проверено автоматически: `pytest` (144 теста), включая offscreen GUI (`QT_QPA_PLATFORM=offscreen`), fake-проверку Win32-логики через подмену `_foreground_title`, grace-период фокуса и безопасный `probe`.
-- PyInstaller one-folder сборка приложения Windows проверена: `dist\phoenix-macro\phoenix-macro.exe simulate` → 4 подтверждённых сбора, код 0; обновлённая сборка с `probe` и `--startup-grace-ms` — `dist\phoenix-macro\phoenix-macro.exe` (проверены `probe` на области 128×72 и `--help`).
-- PyInstaller one-file сборка тест-раннера Windows проверена: `dist\phoenix-tests.exe -q` → 144 passed (14.37 с внутри exe), код 0.
+- Проверено автоматически: `pytest` (174 теста), включая offscreen GUI (`QT_QPA_PLATFORM=offscreen`), fake-проверку Win32-логики через подмену `_foreground_title`, grace-период фокуса, безопасный `probe`, Live Vision, первый запуск, single-instance и `run.py`.
+- Реальное открытие окна GUI проверено в графической сессии Windows (окно `Phoenix Macro — Bees Farm MVP` создаётся и видно через EnumWindows) при запуске `run.py --mode simulate`.
+- `start.bat` проверен в Windows: находит `.venv`, проверяет зависимости и запускает GUI без консольного окна.
+- PyInstaller one-file сборка `PhoenixMacro.exe` (windowed, без консоли) проверена: `dist\PhoenixMacro.exe --mode simulate --skip-first-run --smoke-test-ms 2000` завершается кодом 0.
+- PyInstaller one-file сборка тест-раннера Windows проверена: `dist\phoenix-tests.exe -q` → 174 passed, код 0.
 
 ### Чек-лист ручной проверки Windows (реальная среда/разрешённая игра)
 
@@ -36,7 +38,7 @@
 - Захват: MSS (нужно разрешение **Screen Recording** для терминала/Python/собранного приложения: System Settings → Privacy & Security → Screen Recording).
 - Ввод: pynput (нужно разрешение **Accessibility**: System Settings → Privacy & Security → Accessibility; при необходимости Input Monitoring). Ошибки инициализации/ввода превращаются в `ControllerError`/`ConfigError`.
 - Фокус: `MacOSFocusMonitor` использует `NSWorkspace.sharedWorkspace().frontmostApplication()` и сравнивает `localizedName`/`bundleIdentifier` с `--window-title`. Требуется `pip install pyobjc-framework-Cocoa` (extra `.[macos]`).
-- PyInstaller: spec `phoenix_macro.spec` запускается на macOS для получения executable-папки; подпись/нотаризация не автоматизированы.
+- PyInstaller: spec `PhoenixMacro.spec` запускается на macOS для сборки windowed one-file `dist/PhoenixMacro` (имя файла зависит от ОС); подпись/нотаризация не автоматизированы.
 
 **Статус:** код написан, но в текущей Windows-среде не исполнялся. Ниже — обязательный чек-лист перед заявлением о поддержке macOS.
 
@@ -49,7 +51,7 @@
 - [ ] Выдать разрешения Screen Recording и Accessibility; проверить `python -m engine.cli run --mode real --allow-real-input --window-title Roblox --region ...` в разрешённой среде.
 - [ ] Проверить, что `frontmostApplication` корректно определяется для клиента Roblox; при смене приложения — `focus_lost`, освобождение клавиш, `STOPPED`.
 - [ ] Проверить, что `pynput` реально отправляет ввод только после `--allow-real-input` и освобождает клавиши при остановке.
-- [ ] `pyinstaller --noconfirm phoenix_macro.spec`; запустить `dist/phoenix-macro/phoenix-macro simulate`; при распространении — подписать/нотаризовать.
+- [ ] `pyinstaller --noconfirm --clean PhoenixMacro.spec`; запустить `dist/PhoenixMacro --mode simulate --skip-first-run --smoke-test-ms 2000`; при распространении — подписать/нотаризовать.
 - [ ] Зафиксировать версию macOS, архитектуру CPU (x86_64/arm64) и результаты в этом файле/CHANGELOG.
 
 ## Linux (экспериментально)
@@ -62,7 +64,7 @@
 
 ## Сборка
 
-- PyInstaller не кросс-компилирует: запускать `pyinstaller --noconfirm phoenix_macro.spec` отдельно на Windows и macOS (и, при необходимости, Linux).
+- PyInstaller не кросс-компилирует: запускать `pyinstaller --noconfirm --clean PhoenixMacro.spec` отдельно на Windows и macOS (и, при необходимости, Linux).
 - Spec включает `assets/`, `config/data/`, `profiles/` и скрытые импорты GUI/pynput.
 - Готовые бинарники в репозиторий не коммитятся (`.gitignore`: `build/`, `dist/`).
 - Статус фактической сборки в текущей среде см. в [CHANGELOG.md](../CHANGELOG.md).

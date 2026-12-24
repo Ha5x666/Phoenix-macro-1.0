@@ -2,6 +2,50 @@
 
 Все заметные изменения проекта Phoenix / Bees Farm Macro.
 
+## [0.2.0] — 2026-12-24
+
+Доведение MVP до удобного тестируемого состояния: публикация в GitHub, запуск двойным кликом, расширенный GUI с Live Vision, сборка `PhoenixMacro.exe`, CI.
+
+### Добавлено
+
+- **Публикация в GitHub**: исходный код, assets, конфигурации, документация и тесты в `Ha5x666/Phoenix-macro-1.0` (ветка `main`, коммиты с исходным MVP и этой версией).
+- **Простые точки запуска**: `start.bat` (проверка Python, автосоздание `.venv`, установка зависимостей, запуск GUI, понятные ошибки с `pause`), `run.py` (единая точка входа: без аргументов GUI Simulation, с аргументами — CLI), `main.py` как совместимый алиас, `start.sh`/`start.command` для macOS/Linux.
+- **`PhoenixMacro.spec` → `dist\PhoenixMacro.exe`**: PyInstaller one-file, windowed (`console=False`), ресурсы `assets/`, `config/data/`, `profiles/` внутри; без установленного Python.
+- **Пути и данные**: `config/paths.py` — независимость от текущей директории, автопоиск `assets/`, пользовательские `%LOCALAPPDATA%\PhoenixMacro` (профили, журналы, состояние) для EXE, переопределения через `PHOENIX_*` переменные.
+- **GUI**:
+  - выбор профиля из `profiles/` с загрузкой при переключении, кнопки «Сохранить» и «Сохранить как…»;
+  - выбор режима: **Simulation / Replay / Live Vision / Real** с пояснением и блокировкой настроек во время работы;
+  - поля для окна, области захвата, папки кадров Replay, подтверждения Real, порога OpenCV 0.50–1.00;
+  - кнопка «Найти окна» (Win32 EnumWindows; macOS Quartz при наличии), список видимых окон и автоподстановка области;
+  - панель состояния движка: состояние, режим, поле, маршрут, текущая/предлагаемая цель, подтверждённые/неподтверждённые сборы, попытки, ошибки, паузы, индикаторы захвата и backend;
+  - предпросмотр кадров с рамками, подсветкой цели AI Gather, списком объектов (тип, координаты, уверенность, приоритет, метка «→ ЦЕЛЬ») и счётчиком найденного;
+  - информация о загруженных шаблонах из `assets/` (всего/включено, поля, путь);
+  - живой предпросмотр по таймеру, обновление журнала событий/ошибок, отзывчивый Qt-поток.
+- **Live Vision (`engine/live_vision.py`)**: фоновый захват выбранного окна/области, OpenCV, `TargetSelector` для предлагаемой цели AI Gather; контроллер не создаётся, ввод не отправляется. Отдельный статус/счётчики и обработка ошибок захвата/распознавания.
+- **Первый запуск**: диалог с ресурсами, состоянием зависимостей, рекомендуемым режимом Simulation, подсказкой по Live Vision и ограничениями; отметка о первом запуске в `state.json` (`config/diagnostics.py`).
+- **Single-instance**: `engine/single_instance.py` (Windows mutex, POSIX lock-файл); повторный запуск GUI показывает понятное сообщение.
+- **Grace-период фокуса**: в Real/`probe` есть 5 секунд (`--focus-grace-ms`/`--startup-grace-ms`) на переключение в окно игры; до получения фокуса кадры/ввод не используются, после потери фокуса — немедленная безопасная остановка.
+- **Диагностика**: `config/diagnostics.py` (отчёт о среде), `--skip-first-run`, `--smoke-test-ms` для автоматического закрытия GUI при проверках; crash-лог `logs/crash.log`.
+- **CI (подготовлен, требует scope `workflow` для публикации)**: шаблон `ci/github-actions-ci.yml` — тесты на Windows/Python 3.12, сборка `PhoenixMacro.exe`, offscreen smoke-тест EXE, artifact, GitHub Release по тегам `v*`. Файл `.github/workflows/ci.yml` не отправлен: OAuth-токен `gh` не имеет scope `workflow` (см. README); после `gh auth refresh -s workflow` шаблон копируется в `.github/workflows/ci.yml` и пушится.
+- **Документация**: README переписан как пошаговое руководство для обычного пользователя, добавлен `QUICKSTART.md`; обновлены ARCHITECTURE, CONFIGURATION, TESTING, PLATFORMS.
+- **Тесты**: 174 автотеста (добавлены проверки путей/диагностики первого запуска, Live Vision, single-instance, `run.py`, режимов/валидации GUI, первого запуска в `run_gui`).
+
+### Изменено
+
+- `Engine`: `last_observations` публикуются до события `targets_observed`, чтобы GUI не читал устаревший список; в `COLLECTING` сохраняются последние детекции для стабильного предпросмотра.
+- `annotate_frame` поддерживает подсветку предлагаемой цели.
+- `ProfileStore` и CLI используют динамические пути по умолчанию; логи и журналы по умолчанию — в пользовательской директории для EXE.
+- `phoenix_macro.spec` заменён на `PhoenixMacro.spec` (windowed one-file `PhoenixMacro.exe`).
+
+### Проверено в среде разработки (Windows x64, Python 3.14.5)
+
+- `python -m pytest -q` → **174 passed**; `dist\phoenix-tests.exe -q` (frozen) → **174 passed in 11.38s**, код 0.
+- `python run.py simulate --duration 15 --no-log-file --no-journal` → 4 подтверждённых сбора, 0 ошибок, код 0.
+- `python -m engine.cli replay --frames <dir> --duration 4` → навигация, обнаружение токенов, ожидаемые `collect_unconfirmed` на статичных кадрах, код 0.
+- PyInstaller: `pyinstaller --noconfirm --clean PhoenixMacro.spec` → `dist\PhoenixMacro.exe` (~112 МБ); offscreen smoke `--mode simulate --skip-first-run --smoke-test-ms 1500` → код 0; реальное окно `Phoenix Macro - Bees Farm MVP` создаётся и видно (MainWindowTitle / EnumWindows), отвечает; диалог первого запуска открывается с заголовком «Phoenix Macro — первый запуск».
+- `start.bat --mode simulate --skip-first-run --smoke-test-ms 3500` → находит `.venv`, проверяет зависимости, запускает GUI; `BAT_EXIT=0`, лог создаётся.
+- Источник: `run.py --mode simulate --skip-first-run --smoke-test-ms 1200` → окно открывается и закрывается, код 0.
+
 ## [0.1.0] — 2026-12-23
 
 Первая версия MVP по ТЗ `Bees_Farm_TZ_v0.2` (backend-first, минимальный GUI).

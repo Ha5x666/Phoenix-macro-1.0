@@ -18,6 +18,7 @@ from .sources import (
     SequenceFrameCapture,
     normalize_region,
 )
+from .windows import WindowInfo, format_region, list_windows
 
 __all__ = [
     "AlwaysFocusedMonitor",
@@ -34,6 +35,9 @@ __all__ = [
     "RecordedFramesCapture",
     "SequenceFrameCapture",
     "WindowsFocusMonitor",
+    "WindowInfo",
     "create_focus_monitor",
+    "format_region",
+    "list_windows",
     "normalize_region",
 ]

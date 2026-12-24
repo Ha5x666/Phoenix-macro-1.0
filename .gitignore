@@ -6,9 +6,15 @@ __pycache__/
 .coverage
 htmlcov/
 build/
+build_*/
 dist/
 logs/
 *.log
+.env
+.env.*
+*.pem
+*.key
+secrets/
 .idea/
 .vscode/
 .DS_Store

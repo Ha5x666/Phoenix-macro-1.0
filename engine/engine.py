@@ -646,6 +646,10 @@ class Engine:
                 observations: list[Observation] = []
                 if state in (SessionState.FARMING, SessionState.TARGETING, SessionState.VERIFYING):
                     observations = self._detect_tokens(frame)
+                elif state == SessionState.COLLECTING:
+                    # Keep the last detections for a stable GUI preview while
+                    # the collection action delay is being awaited.
+                    observations = self._last_observations
                 self._last_observations = observations
 
                 if state == SessionState.NAVIGATING:
@@ -723,6 +727,9 @@ class Engine:
                 raise VisionError("token detector returned a non-Observation item")
             observations.append(item)
         observations.sort(key=lambda o: (-o.confidence, o.token_type, o.bbox))
+        # Publish before emitting so GUI listeners reading last_observations see
+        # the same observations as the event payload.
+        self._last_observations = list(observations)
         if observations:
             self.stats.increment("observations_detected", len(observations))
             self._emit(

@@ -9,9 +9,10 @@ import time
 from pathlib import Path
 from typing import Sequence
 
+from config import paths
 from config.catalog import Catalog
 from config.models import ConfigError, Profile, normalize_profile, validate_profile
-from config.profile_store import DEFAULT_PROFILES_DIR, ProfileStore
+from config.profile_store import ProfileStore
 from telemetry.logging_setup import configure_logging
 
 from .events import EngineEvent, EventKind
@@ -67,7 +68,7 @@ def parse_region(value: str | None) -> tuple[int, int, int, int] | None:
 
 def load_profile_from_args(
     catalog: Catalog,
-    profiles_dir: str | Path,
+    profiles_dir: str | Path | None,
     profile_arg: str | None,
     field_override: str | None = None,
     cannon_override: bool | None = None,
@@ -93,7 +94,7 @@ def load_profile_from_args(
 
 def add_common_runtime_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--profile", help="profile JSON path or profile name inside --profiles-dir")
-    parser.add_argument("--profiles-dir", default=str(DEFAULT_PROFILES_DIR))
+    parser.add_argument("--profiles-dir", default=None, help="profiles directory (default: user data / profiles)")
     parser.add_argument("--field", help="override profile field id")
     cannon = parser.add_mutually_exclusive_group()
     cannon.add_argument("--cannon", dest="cannon", action="store_true", default=None, help="enable cannon route")
@@ -110,9 +111,9 @@ def add_common_runtime_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--tick-ms", type=positive_int, default=60, help="engine loop period in ms")
     parser.add_argument("--no-loop", action="store_true", help="do not loop recorded frames")
-    parser.add_argument("--journal", default="logs/journal.jsonl", help="JSONL journal path")
+    parser.add_argument("--journal", default=None, help="JSONL journal path (default: logs/journal.jsonl)")
     parser.add_argument("--no-journal", action="store_true", help="disable JSONL journal file (memory only)")
-    parser.add_argument("--log-dir", default="logs", help="directory for rotating application log")
+    parser.add_argument("--log-dir", default=None, help="directory for rotating application log")
     parser.add_argument("--no-log-file", action="store_true", help="log to console only")
     parser.add_argument("--verbose", action="store_true", help="verbose output")
 
@@ -127,6 +128,10 @@ def add_duration_arg(parser: argparse.ArgumentParser, default: float | None) -> 
 
 
 def runtime_options_from_args(args: argparse.Namespace, mode: str) -> RuntimeOptions:
+    if getattr(args, "no_journal", False):
+        journal_path = None
+    else:
+        journal_path = getattr(args, "journal", None) or str(paths.default_logs_dir() / "journal.jsonl")
     return RuntimeOptions(
         mode=mode,
         frames_dir=getattr(args, "frames", None),
@@ -135,7 +140,7 @@ def runtime_options_from_args(args: argparse.Namespace, mode: str) -> RuntimeOpt
         allow_real_input=bool(getattr(args, "allow_real_input", False)),
         tick_interval_s=float(args.tick_ms) / 1000.0,
         loop_frames=not bool(getattr(args, "no_loop", False)),
-        journal_path=None if getattr(args, "no_journal", False) else getattr(args, "journal", "logs/journal.jsonl"),
+        journal_path=journal_path,
         focus_grace_s=float(getattr(args, "focus_grace_ms", 5000)) / 1000.0,
     )
 
@@ -154,11 +159,13 @@ def _print_event(event: EngineEvent, verbose: bool) -> None:
 
 def run_headless(args: argparse.Namespace, mode: str) -> int:
     catalog = Catalog.load()
-    log_dir = None if getattr(args, "no_log_file", False) else getattr(args, "log_dir", "logs")
+    log_dir = None if getattr(args, "no_log_file", False) else (
+        getattr(args, "log_dir", None) or str(paths.default_logs_dir())
+    )
     configure_logging(verbose=bool(getattr(args, "verbose", False)), log_dir=log_dir)
     profile = load_profile_from_args(
         catalog,
-        getattr(args, "profiles_dir", DEFAULT_PROFILES_DIR),
+        getattr(args, "profiles_dir", None),
         getattr(args, "profile", None),
         getattr(args, "field", None),
         getattr(args, "cannon", None),
@@ -272,11 +279,13 @@ def cmd_catalog(args: argparse.Namespace) -> int:
 def cmd_probe(args: argparse.Namespace) -> int:
     """Safe diagnostic: screen capture + OpenCV only, no controller/input."""
     catalog = Catalog.load()
-    log_dir = None if getattr(args, "no_log_file", False) else getattr(args, "log_dir", "logs")
+    log_dir = None if getattr(args, "no_log_file", False) else (
+        getattr(args, "log_dir", None) or str(paths.default_logs_dir())
+    )
     configure_logging(verbose=bool(getattr(args, "verbose", False)), log_dir=log_dir)
     profile = load_profile_from_args(
         catalog,
-        getattr(args, "profiles_dir", DEFAULT_PROFILES_DIR),
+        getattr(args, "profiles_dir", None),
         getattr(args, "profile", None),
     )
     region = parse_region(getattr(args, "region", None))
@@ -324,7 +333,7 @@ def cmd_gui(args: argparse.Namespace) -> int:
         return 2
     profile = load_profile_from_args(
         catalog,
-        args.profiles_dir,
+        args.profiles_dir or None,
         args.profile,
         args.field,
         args.cannon,
@@ -336,10 +345,12 @@ def cmd_gui(args: argparse.Namespace) -> int:
     return run_gui(
         catalog=catalog,
         options=options,
-        profiles_dir=args.profiles_dir,
+        profiles_dir=args.profiles_dir or paths.default_profiles_dir(),
         initial_profile=profile,
-        log_dir=None if args.no_log_file else args.log_dir,
+        log_dir=None if args.no_log_file else (args.log_dir or paths.default_logs_dir()),
         verbose=args.verbose,
+        skip_first_run=bool(getattr(args, "skip_first_run", False)),
+        smoke_test_ms=int(getattr(args, "smoke_test_ms", 0) or 0),
     )
 
 
@@ -368,7 +379,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gui = sub.add_parser("gui", help="launch the minimal PySide6 GUI")
     add_common_runtime_args(p_gui)
-    p_gui.add_argument("--mode", choices=("simulate", "replay", "real"), default="simulate")
+    p_gui.add_argument(
+        "--mode",
+        choices=("simulate", "replay", "live_vision", "real"),
+        default="simulate",
+        help="operation mode (default: safe Simulation)",
+    )
+    p_gui.add_argument("--skip-first-run", action="store_true", help="skip the first-run welcome dialog")
+    p_gui.add_argument(
+        "--smoke-test-ms",
+        type=nonnegative_int,
+        default=0,
+        help="close the GUI automatically after N ms (for smoke tests)",
+    )
     p_gui.set_defaults(func=cmd_gui)
 
     p_cat = sub.add_parser("catalog", help="print loaded fields and token templates as JSON")
@@ -379,7 +402,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="safe real-screen diagnostic: capture frames and show OpenCV detections (never sends input)",
     )
     p_probe.add_argument("--profile", help="profile JSON path or profile name inside --profiles-dir")
-    p_probe.add_argument("--profiles-dir", default=str(DEFAULT_PROFILES_DIR))
+    p_probe.add_argument("--profiles-dir", default=None, help="profiles directory (default: user data / profiles)")
     p_probe.add_argument("--region", help="capture region left,top,width,height (default: primary monitor)")
     p_probe.add_argument("--window-title", help="require foreground window title substring (e.g. Roblox)")
     p_probe.add_argument("--duration", type=positive_float, default=10.0, help="probe duration in seconds")
@@ -391,7 +414,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="time to switch to the game window before focus is required (default 5000 ms)",
     )
     p_probe.add_argument("--snapshot", help="save annotated best/first frame to this PNG path")
-    p_probe.add_argument("--log-dir", default="logs", help="directory for rotating application log")
+    p_probe.add_argument("--log-dir", default=None, help="directory for rotating application log")
     p_probe.add_argument("--no-log-file", action="store_true", help="log to console only")
     p_probe.add_argument("--verbose", action="store_true", help="verbose logging")
     p_probe.set_defaults(func=cmd_probe)

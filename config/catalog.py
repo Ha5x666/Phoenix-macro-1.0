@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import paths
 from .models import (
     ConfigError,
     FieldDefinition,
@@ -18,8 +19,8 @@ from .models import (
 )
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_ASSETS_DIR = PACKAGE_ROOT / "assets"
-DEFAULT_FIELDS_PATH = Path(__file__).resolve().parent / "data" / "fields.json"
+DEFAULT_ASSETS_DIR = paths.assets_dir()
+DEFAULT_FIELDS_PATH = paths.fields_catalog_path()
 
 
 def classify_token(token_id: str) -> str:
@@ -64,8 +65,8 @@ class Catalog:
         asset_dir: Path | str | None = None,
         fields_path: Path | str | None = None,
     ) -> "Catalog":
-        assets = Path(asset_dir).resolve() if asset_dir is not None else DEFAULT_ASSETS_DIR
-        fields_file = Path(fields_path).resolve() if fields_path is not None else DEFAULT_FIELDS_PATH
+        assets = Path(asset_dir).resolve() if asset_dir is not None else paths.assets_dir()
+        fields_file = Path(fields_path).resolve() if fields_path is not None else paths.fields_catalog_path()
 
         if not assets.is_dir():
             raise ConfigError(f"assets directory not found: {assets}")

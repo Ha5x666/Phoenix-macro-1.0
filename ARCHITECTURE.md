@@ -203,3 +203,27 @@ Read-only клиент Open Cloud v2 (`get_universe`, `get_place`) через HT
 - Проверка результата и оценка расстояния — эвристики, не связанные с игровой механикой.
 - `RobloxOpenCloudClient` не проверялся против живого API (только MockTransport).
 - Нет хранения/редактирования маршрутов в GUI (по ТЗ каталог задаётся конфигурацией).
+
+## 15. Изменения версии 0.2.0
+
+- **Точка входа и запуск**: `run.py` (frozen entry для `PhoenixMacro.exe`) нормализует аргументы: без аргументов → `gui --mode simulate`; опции без подкоманды → GUI; известные подкоманды (`gui`, `simulate`, `replay`, `run`, `probe`, `catalog`) передаются в `engine.cli` без изменений. `main.py` — совместимый алиас. `start.bat`/`start.sh` создают `.venv`, устанавливают зависимости и запускают GUI; `start.command` держит окно Terminal при ошибке.
+- **Пути**: `config/paths.py` — `source_root`/`bundle_root`/`user_data_dir`; frozen-сборка использует `_MEIPASS` только для чтения ресурсов, а профили/журналы/состояние пишет в `%LOCALAPPDATA%\PhoenixMacro` (или аналоги на других ОС). Конфиг-каталог и `assets/` ищутся автоматически, переменные `PHOENIX_*` переопределяют пути.
+- **Live Vision**: `engine/live_vision.py: LiveVisionSession` — независимый от Qt фоновый цикл (поток + Event) или синхронный `process_once()`. Захват → `TemplateTokenDetector` → `TargetSelector.select(current=None)` → `LiveVisionSnapshot(frame, observations, proposed)`. Контроллер не создаётся; `live_vision_sends_input()` всегда `False`.
+- **GUI**: `MainWindow` создаёт runtime bundle только по нажатию «Старт» через инжектируемую фабрику `(RuntimeOptions, Profile) -> RuntimeBundle`; режим Live Vision использует отдельную фабрику `(Profile, RuntimeOptions, on_snapshot, on_error) -> LiveVisionSession`. События движка и снимки Live Vision доставляются в GUI-поток через Qt Signals (`_GuiBridge`). Для Live Vision список объектов и подпись «→ ЦЕЛЬ» показывают предлагаемую цель; в предпросмотре цель выделяется рамкой `TARGET`.
+- **Single-instance**: `engine/single_instance.py` — Windows named mutex `Local\PhoenixMacro_GUI`, POSIX advisory lock; второй GUI завершается с информационным сообщением.
+- **Первый запуск**: `config/diagnostics.py` собирает `EnvironmentReport` (ресурсы, зависимости, ограничения), `ui/first_run.py` показывает диалог; отметка хранится в `state.json`. `--skip-first-run` и `--smoke-test-ms` используются CI/проверками.
+- **Сборка**: `PhoenixMacro.spec` — one-file windowed PyInstaller (`console=False`, `name="PhoenixMacro"`), datas: `assets/`, `config/data/`, `profiles/`; hidden imports всех пакетов. `phoenix_tests.spec`/`run_tests.py` — автономный тест-раннер.
+- **CI (подготовлен)**: шаблон `ci/github-actions-ci.yml` — Windows runner: pytest под Python 3.12, сборка EXE, offscreen smoke-запуск, artifact, GitHub Release для тегов `v*`. Публикация в `.github/workflows/ci.yml` требует OAuth scope `workflow`, которого нет у текущего токена; шаблон нужно скопировать и отправить после `gh auth refresh -s workflow`.
+- **Поток данных GUI Live Vision**:
+
+```
+MSSScreenCapture → TemplateTokenDetector → TargetSelector(profile.tokens, threshold, stale)
+       │                                           │
+       ▼                                           ▼
+   Frame ──────── LiveVisionSnapshot(frame, observations, proposed Candidate)
+                                │ (worker thread)
+                         Qt Signal live_snapshot
+                                ▼
+             MainWindow: annotate_frame(+proposed) → preview, object list,
+                         target label, journal, status; NO Controller call
+```
